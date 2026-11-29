@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { Play, RotateCcw, Settings, X, Download, Upload } from 'lucide-react';
 import { calculateGarbage } from './attackTable';
+import { GamepadProbe, getPrimaryGamepad, pressedButtons, probeGamepad } from './gamepad';
 import {
   Difficulty,
   DIFFICULTIES,
@@ -315,6 +316,12 @@ export default function App() {
   
   const [gamepadBindings, setGamepadBindings] = useState(DEFAULT_GAMEPAD_BINDINGS);
   const [listeningGamepadKey, setListeningGamepadKey] = useState<string | null>(null);
+  const [gamepadInfo, setGamepadInfo] = useState<{ probe: GamepadProbe['status']; id: string | null; pressed: number[] }>({
+    probe: 'none',
+    id: null,
+    pressed: [],
+  });
+  const padPressedRef = useRef<Set<number>>(new Set());
   
   const [handling, setHandling] = useState(DEFAULT_HANDLING);
   
@@ -1280,8 +1287,7 @@ export default function App() {
   const pollGamepad = useCallback(() => {
     if (showSettings) return; // Don't process game input while settings are open
     
-    const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
-    const gp = gamepads[0];
+    const gp = getPrimaryGamepad();
     if (!gp) return;
 
     const state = {
@@ -1720,31 +1726,40 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [listeningKey]);
 
-  // Gamepad binding listener
+  // Live gamepad state while the settings panel is open: it drives both the
+  // status readout and rebinding, so "nothing happens" tells you why.
   useEffect(() => {
-    if (!listeningGamepadKey) return;
-    
-    let animationFrameId: number;
-    
-    const pollSettingsGamepad = () => {
-      const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
-      const gp = gamepads[0];
-      if (gp) {
-        for (let i = 0; i < gp.buttons.length; i++) {
-          if (gp.buttons[i].pressed) {
-            setGamepadBindings(prev => ({ ...prev, [listeningGamepadKey]: i }));
+    if (!showSettings || settingsTab !== 'gamepad') return;
+
+    let frame = 0;
+    let lastKey = '';
+    const tick = () => {
+      const probe = probeGamepad();
+      const gp = probe.status === 'ok' ? probe.pad : null;
+      const pressed = pressedButtons(gp);
+
+      const key = `${probe.status}|${gp ? gp.id : ''}|${pressed.join(',')}`;
+      if (key !== lastKey) {
+        lastKey = key;
+        setGamepadInfo({ probe: probe.status, id: gp ? gp.id : null, pressed });
+        // Bind on the rising edge only, so a button held down when the row was
+        // clicked does not immediately claim the binding.
+        if (gp && listeningGamepadKey) {
+          const fresh = pressed.find(i => !padPressedRef.current.has(i));
+          if (fresh !== undefined) {
+            setGamepadBindings(prev => ({ ...prev, [listeningGamepadKey]: fresh }));
             setListeningGamepadKey(null);
-            return;
           }
         }
       }
-      animationFrameId = requestAnimationFrame(pollSettingsGamepad);
+      padPressedRef.current = new Set(pressed);
+
+      frame = requestAnimationFrame(tick);
     };
-    
-    animationFrameId = requestAnimationFrame(pollSettingsGamepad);
-    
-    return () => cancelAnimationFrame(animationFrameId);
-  }, [listeningGamepadKey]);
+
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [showSettings, settingsTab, listeningGamepadKey]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!isPlayingRef.current || gameOverRef.current || !pieceRef.current) return;
@@ -2131,6 +2146,32 @@ export default function App() {
 
             {settingsTab === 'gamepad' && (
               <div className="space-y-4">
+                <div className={`rounded-lg px-3 py-2 text-[11px] border ${
+                  gamepadInfo.id
+                    ? 'border-emerald-700/60 bg-emerald-500/10 text-emerald-300'
+                    : 'border-amber-700/60 bg-amber-500/10 text-amber-300'
+                }`}>
+                  {gamepadInfo.id ? (
+                    <span>
+                      Controller: <span className="font-mono">{gamepadInfo.id.slice(0, 48)}</span>
+                      {gamepadInfo.pressed.length > 0 && (
+                        <span className="text-cyan-300 block">buttons pressed: {gamepadInfo.pressed.join(', ')}</span>
+                      )}
+                    </span>
+                  ) : gamepadInfo.probe === 'blocked' ? (
+                    <span>
+                      This page is not allowed to read controllers (the embedder did not grant the
+                      gamepad permission). Open the game in its own browser tab and it will work.
+                    </span>
+                  ) : gamepadInfo.probe === 'unsupported' ? (
+                    <span>This browser does not expose the Gamepad API.</span>
+                  ) : (
+                    <span>
+                      No controller detected. Press a button on it — the browser only reports a pad
+                      once it has seen input, and the window has to be focused.
+                    </span>
+                  )}
+                </div>
                 {Object.entries(gamepadBindings).map(([action, btnIndex]) => (
                   <div key={action} className="flex justify-between items-center">
                     <span className="text-slate-300 capitalize">{action.replace(/([A-Z])/g, ' $1').trim()}</span>
@@ -2146,6 +2187,10 @@ export default function App() {
                     </button>
                   </div>
                 ))}
+                <p className="text-[11px] leading-snug text-slate-500">
+                  Click a row, then press the button you want on the controller. Sticks are always
+                  bound to movement.
+                </p>
               </div>
             )}
 
