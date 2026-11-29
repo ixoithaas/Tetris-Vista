@@ -27,6 +27,13 @@ export interface Card {
   holds: number;
   maxH: number;
   holes: number;
+  /** garbage rows actually added to the board */
+  garbageTaken: number;
+  /** highest combo index a clear used (0 = the first clear of a chain) */
+  maxCombo: number;
+  /** clears that happened at combo >= 2, and the attack they paid */
+  comboClears: number;
+  comboAttack: number;
   dead: boolean;
   ms: number;
   maxMs: number;
@@ -69,7 +76,26 @@ const holesOf = (b: number[][]) => {
   return h;
 };
 
-export function playOut(difficulty: Difficulty, pieces: number, garbage = 0, seed = 811, preset?: BotPreset): Card {
+export interface PlayOptions {
+  /** hide the pending garbage from the bot, to measure what knowing costs */
+  blindToGarbage?: boolean;
+  /**
+   * 'random' is what the game does: a fresh hole column in every row.
+   * 'shared' is classic tetris: one column per dump, so the rows can be dug as
+   * a well. Comparing the two says whether the bot's weakness is its play or
+   * the shape of the garbage it is handed.
+   */
+  garbageHoles?: 'random' | 'shared';
+}
+
+export function playOut(
+  difficulty: Difficulty,
+  pieces: number,
+  garbage = 0,
+  seed = 811,
+  preset?: BotPreset,
+  opts: PlayOptions = {},
+): Card {
   const cfg = preset ?? DIFFICULTIES_CONFIG[difficulty];
   const bag = makeBag(seed);
   let rngState = (seed * 2654435761) >>> 0;
@@ -81,22 +107,28 @@ export function playOut(difficulty: Difficulty, pieces: number, garbage = 0, see
   let hold: number | null = null;
   let canHold = true;
   let queue = bag(8);
+  // Fractional garbage rates are kept in a carry so `garbage = 0.5` really means
+  // one row every other piece instead of rounding up to one every piece.
+  let incomingCarry = 0;
   let incoming = 0;
   let dead = false;
 
   const card: Card = {
     pieces: 0, lines: 0, sent: 0, quads: 0, tspins: 0, tst: 0, pcs: 0,
-    singles: 0, doubles: 0, triples: 0, holds: 0, maxH: 0, holes: 0, dead: false, ms: 0, maxMs: 0,
+    singles: 0, doubles: 0, triples: 0, holds: 0, maxH: 0, holes: 0, garbageTaken: 0,
+    maxCombo: 0, comboClears: 0, comboAttack: 0, dead: false, ms: 0, maxMs: 0,
   };
 
   for (let n = 0; n < pieces && !dead; n++) {
     const current = queue.shift() as number;
     while (queue.length < 6) queue.push(...bag(1));
 
-    if (incoming > 0) {
-      board = applyGarbage(board, incoming, rand);
-      incoming = 0;
-    }
+    // The game applies queued garbage on lock, i.e. after this piece is placed.
+    // So the bot decides on the pre-garbage board and can still cancel rows with
+    // its clear — which is exactly how `incomingGarbage` reaches the search.
+    const pending = incoming;
+    let leftToApply = pending;
+    incoming = 0;
 
     // top out if the spawn cell is occupied
     const spawnX = Math.floor(COLS / 2) - Math.floor(SHAPES[current][0].length / 2);
@@ -115,7 +147,7 @@ export function playOut(difficulty: Difficulty, pieces: number, garbage = 0, see
       canHold,
       b2b,
       combo,
-      incomingGarbage: 0,
+      incomingGarbage: opts.blindToGarbage ? 0 : pending,
       difficulty,
       preset: cfg,
       rng: rand,
@@ -186,13 +218,28 @@ export function playOut(difficulty: Difficulty, pieces: number, garbage = 0, see
       const b2bClear = cleared === 4 || spin !== null;
       const attack = calculateGarbage(cleared, spin, b2bClear ? b2b : 0, Math.max(0, combo), pc);
       card.sent += attack;
+      card.maxCombo = Math.max(card.maxCombo, combo);
+      if (combo >= 2) {
+        card.comboClears++;
+        card.comboAttack += attack;
+      }
+      // The game spends the attack on its own queued garbage first — a clear is
+      // what cancels incoming rows, exactly as the search assumes.
+      leftToApply = Math.max(0, leftToApply - attack);
       if (b2bClear) b2b++;
       else b2b = 0;
     } else {
       combo = -1;
     }
+    if (leftToApply > 0) {
+      board = applyGarbage(board, leftToApply, rand, opts.garbageHoles ?? 'random');
+      card.garbageTaken += leftToApply;
+    }
     // Garbage arrives at a fixed rate per piece, like an opponent's pressure.
-    incoming += Math.round(garbage);
+    incomingCarry += garbage;
+    const whole = Math.floor(incomingCarry);
+    incomingCarry -= whole;
+    incoming += whole;
 
     card.pieces++;
     card.maxH = Math.max(card.maxH, heightOf(board));
@@ -225,11 +272,17 @@ function merge(board: number[][], m: number[][], x: number, y: number) {
   }));
 }
 
-function applyGarbage(board: number[][], lines: number, rand: () => number) {
+function applyGarbage(
+  board: number[][],
+  lines: number,
+  rand: () => number,
+  holeMode: 'random' | 'shared' = 'random',
+) {
   const b = board.map(r => [...r]);
+  const sharedHole = Math.floor(rand() * COLS);
   for (let i = 0; i < lines; i++) {
     b.shift();
-    const hole = Math.floor(rand() * COLS);
+    const hole = holeMode === 'shared' ? sharedHole : Math.floor(rand() * COLS);
     const row = new Array(COLS).fill(8);
     row[hole] = 0;
     b.push(row);

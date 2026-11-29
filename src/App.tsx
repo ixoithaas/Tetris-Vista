@@ -361,6 +361,11 @@ export default function App() {
   const aiHoldRef = useRef<number | null>(null);
   const aiCanHoldRef = useRef(true);
   const p1CanHoldRef = useRef(true);
+  // The garbage queue a plan was made against. If it moves while the piece is
+  // still in the air, re-plan: a clear cancels queued rows, but only if the bot
+  // knows they are there.
+  const p1PlanGarbageRef = useRef(0);
+  const aiPlanGarbageRef = useRef(0);
   const [aiStrategy, setAiStrategy] = useState<{ label: string; detail: string } | null>(null);
   const aiStrategyRef = useRef<{ label: string; detail: string } | null>(null);
   const aiDecisionIdRef = useRef(0);
@@ -941,6 +946,9 @@ const resolveAiTarget = (
       incomingGarbage: p1GarbageQueueRef.current,
       difficulty: aiDifficultyRef.current,
     });
+    // Stamped even when there is no decision: otherwise a failed plan would
+    // re-run the search on every frame while the queue is unchanged.
+    p1PlanGarbageRef.current = p1GarbageQueueRef.current;
     if (!decision) {
       p1AiTargetRef.current = null;
       return;
@@ -969,6 +977,7 @@ const resolveAiTarget = (
       incomingGarbage: aiGarbageQueueRef.current,
       difficulty: aiDifficultyRef.current,
     });
+    aiPlanGarbageRef.current = aiGarbageQueueRef.current;
     if (!decision) {
       aiTargetRef.current = null;
       return;
@@ -1394,7 +1403,9 @@ const resolveAiTarget = (
     // Player 1 Update
     if (!gameOverRef.current) {
       if (isAiEnabledRef.current && pieceRef.current) {
-        if (!p1AiTargetRef.current) planP1Move();
+        // Re-plan when the piece changes and when garbage arrives mid-piece:
+        // a clear can cancel queued rows, but only if the bot knows about them.
+        if (!p1AiTargetRef.current || p1PlanGarbageRef.current !== p1GarbageQueueRef.current) planP1Move();
         if (p1AiTargetRef.current) {
           p1AiTimerRef.current += deltaTime;
           const delayMs = 1000 / aiPpsRef.current;
@@ -1484,7 +1495,7 @@ const resolveAiTarget = (
     // AI Update
     if (!aiGameOverRef.current) {
       if (aiPieceRef.current) {
-        if (!aiTargetRef.current) planAiOpponentMove();
+        if (!aiTargetRef.current || aiPlanGarbageRef.current !== aiGarbageQueueRef.current) planAiOpponentMove();
         if (aiTargetRef.current) {
           aiTimerRef.current += deltaTime;
           const delayMs = 1000 / aiPpsRef.current;
