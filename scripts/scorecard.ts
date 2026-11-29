@@ -29,6 +29,11 @@ export interface Card {
   holes: number;
   /** garbage rows actually added to the board */
   garbageTaken: number;
+  /** highest combo index a clear used (0 = the first clear of a chain) */
+  maxCombo: number;
+  /** clears that happened at combo >= 2, and the attack they paid */
+  comboClears: number;
+  comboAttack: number;
   dead: boolean;
   ms: number;
   maxMs: number;
@@ -74,6 +79,13 @@ const holesOf = (b: number[][]) => {
 export interface PlayOptions {
   /** hide the pending garbage from the bot, to measure what knowing costs */
   blindToGarbage?: boolean;
+  /**
+   * 'random' is what the game does: a fresh hole column in every row.
+   * 'shared' is classic tetris: one column per dump, so the rows can be dug as
+   * a well. Comparing the two says whether the bot's weakness is its play or
+   * the shape of the garbage it is handed.
+   */
+  garbageHoles?: 'random' | 'shared';
 }
 
 export function playOut(
@@ -103,7 +115,8 @@ export function playOut(
 
   const card: Card = {
     pieces: 0, lines: 0, sent: 0, quads: 0, tspins: 0, tst: 0, pcs: 0,
-    singles: 0, doubles: 0, triples: 0, holds: 0, maxH: 0, holes: 0, garbageTaken: 0, dead: false, ms: 0, maxMs: 0,
+    singles: 0, doubles: 0, triples: 0, holds: 0, maxH: 0, holes: 0, garbageTaken: 0,
+    maxCombo: 0, comboClears: 0, comboAttack: 0, dead: false, ms: 0, maxMs: 0,
   };
 
   for (let n = 0; n < pieces && !dead; n++) {
@@ -205,6 +218,11 @@ export function playOut(
       const b2bClear = cleared === 4 || spin !== null;
       const attack = calculateGarbage(cleared, spin, b2bClear ? b2b : 0, Math.max(0, combo), pc);
       card.sent += attack;
+      card.maxCombo = Math.max(card.maxCombo, combo);
+      if (combo >= 2) {
+        card.comboClears++;
+        card.comboAttack += attack;
+      }
       // The game spends the attack on its own queued garbage first — a clear is
       // what cancels incoming rows, exactly as the search assumes.
       leftToApply = Math.max(0, leftToApply - attack);
@@ -214,7 +232,7 @@ export function playOut(
       combo = -1;
     }
     if (leftToApply > 0) {
-      board = applyGarbage(board, leftToApply, rand);
+      board = applyGarbage(board, leftToApply, rand, opts.garbageHoles ?? 'random');
       card.garbageTaken += leftToApply;
     }
     // Garbage arrives at a fixed rate per piece, like an opponent's pressure.
@@ -254,11 +272,17 @@ function merge(board: number[][], m: number[][], x: number, y: number) {
   }));
 }
 
-function applyGarbage(board: number[][], lines: number, rand: () => number) {
+function applyGarbage(
+  board: number[][],
+  lines: number,
+  rand: () => number,
+  holeMode: 'random' | 'shared' = 'random',
+) {
   const b = board.map(r => [...r]);
+  const sharedHole = Math.floor(rand() * COLS);
   for (let i = 0; i < lines; i++) {
     b.shift();
-    const hole = Math.floor(rand() * COLS);
+    const hole = holeMode === 'shared' ? sharedHole : Math.floor(rand() * COLS);
     const row = new Array(COLS).fill(8);
     row[hole] = 0;
     b.push(row);
