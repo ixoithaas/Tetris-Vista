@@ -7,6 +7,7 @@ import {
   DIFFICULTY_LABELS,
   DIFFICULTY_NOTES,
   decide as aiDecide,
+  resolveTarget,
 } from './ai';
 
 const COLS = 10;
@@ -856,41 +857,6 @@ export default function App() {
   }, []);
 
 
-/**
- * Resolves the exact board position the piece is teleported to.
- *
- * The search reports a real resting row, so it is used verbatim when it is legal
- * on the live board — that is what lets tucks and T-spins land exactly where the
- * AI planned them. If anything drifted, the matrix is dropped from above instead
- * so the bot can never place a piece inside the stack.
- */
-const resolveAiTarget = (
-  board: number[][],
-  matrix: number[][],
-  targetX: number,
-  targetY: number,
-) => {
-  const collidesAt = (py: number) => {
-    for (let yy = 0; yy < matrix.length; yy++) {
-      for (let xx = 0; xx < matrix[yy].length; xx++) {
-        if (matrix[yy][xx] === 0) continue;
-        const by = py + yy;
-        const bx = targetX + xx;
-        if (by < 0) continue;
-        if (bx < 0 || bx >= COLS || by >= ROWS) return true;
-        if (board[by] && board[by][bx] !== 0) return true;
-      }
-    }
-    return false;
-  };
-
-  if (collidesAt(targetY)) return { x: targetX, y: targetY };
-
-  let y = -matrix.length;
-  while (!collidesAt(y + 1)) y++;
-  return { x: targetX, y };
-};
-
   const spawnPiece = useCallback((specificTypeId?: number) => {
     if (nextPiecesRef.current.length === 0) {
       initNextPieces();
@@ -1422,7 +1388,7 @@ const resolveAiTarget = (
               piece.rotationState = target.rotation;
               let matrix = SHAPES[piece.typeId];
               for (let i = 0; i < target.rotation; i++) matrix = rotateMatrix(matrix, 1);
-              const at = resolveAiTarget(boardRef.current, matrix, target.x, target.y);
+              const at = resolveTarget(boardRef.current, matrix, target.x, target.y);
               piece.matrix = matrix;
               piece.x = at.x;
               piece.y = at.y;
@@ -1512,7 +1478,7 @@ const resolveAiTarget = (
               piece.rotationState = target.rotation;
               let matrix = SHAPES[piece.typeId];
               for (let i = 0; i < target.rotation; i++) matrix = rotateMatrix(matrix, 1);
-              const at = resolveAiTarget(aiBoardRef.current, matrix, target.x, target.y);
+              const at = resolveTarget(aiBoardRef.current, matrix, target.x, target.y);
               piece.matrix = matrix;
               piece.x = at.x;
               piece.y = at.y;
