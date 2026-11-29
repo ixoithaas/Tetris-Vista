@@ -1,12 +1,38 @@
 /**
- * Plays complete games and reports what the GAME would actually pay out, using
- * the real attack table and the real garbage/clear rules.  Run:
- *   npx tsx scripts/scorecard.ts [pieces] [garbage]
+ * Plays complete games with the game's own rules and reports what the bot
+ * achieves.   Run:  npx tsx scripts/scorecard.ts [pieces] [garbagePerPiece]
+ *
+ * This is the number that matters: how much garbage the bot sends per piece,
+ * how often it dies, and that it actually builds the things it claims to
+ * (tetrises, T-spins, all clears) rather than just surviving.
  */
-import { Board, COLS, ROWS, boardToRows, createBoard, maxHeightOf, simulate } from '../src/ai/engine';
-import { CONFIG, Decision, Difficulty, DIFFICULTIES, chooseOpener, decide } from '../src/ai/strategy';
+import { COLS, ROWS, SHAPES, matrixFor } from '../src/ai/gems';
+import { decide, Difficulty, DIFFICULTIES } from '../src/ai';
+import type { BotPreset } from '../src/ai/params';
+import { DIFFICULTIES_CONFIG } from '../src/ai/params';
 import { calculateGarbage } from '../src/attackTable';
 
+
+export interface Card {
+  pieces: number;
+  lines: number;
+  sent: number;
+  quads: number;
+  tspins: number;
+  tst: number;
+  pcs: number;
+  singles: number;
+  doubles: number;
+  triples: number;
+  holds: number;
+  maxH: number;
+  holes: number;
+  dead: boolean;
+  ms: number;
+  maxMs: number;
+}
+
+/** Deterministic 7-bag. */
 function makeBag(seed: number) {
   let s = seed >>> 0;
   const r = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 0x100000000);
@@ -24,135 +50,237 @@ function makeBag(seed: number) {
   };
 }
 
-export interface Card {
-  pieces: number;
-  lines: number;
-  sent: number;
-  quads: number;
-  tspins: number;
-  tst: number;
-  pcs: number;
-  tetrisPcs: number;
-  singles: number;
-  doubles: number;
-  triples: number;
-  holds: number;
-  maxH: number;
-  dead: boolean;
-}
+const emptyBoard = (): number[][] => Array.from({ length: ROWS }, () => new Array(COLS).fill(0));
 
-export function playOut(difficulty: Difficulty, pieces: number, garbage = 0, seed = 811): Card {
-  const cfg = CONFIG[difficulty];
-  const nextPiece = makeBag(seed);
-  let st = (seed * 2654435761) >>> 0;
-  const rand = () => ((st = (st * 1664525 + 1013904223) >>> 0) / 0x100000000);
+const heightOf = (b: number[][]) => {
+  for (let y = 0; y < ROWS; y++) if (b[y].some(v => v !== 0)) return ROWS - y;
+  return 0;
+};
 
-  let board: Board = createBoard();
-  let b2b = 0, combo = -1, sent = 0, lines = 0, incoming = 0;
-  let quads = 0, tspins = 0, tst = 0, pcs = 0, tetrisPcs = 0;
-  let singles = 0, doubles = 0, triples = 0, holds = 0;
-  let hold: number | null = null, canHold = true, piecesPlaced = 0, maxH = 0;
-  let plan: Decision['plan'] = null;
-  let wellCol = -1;
-  let dead = false, used = 0;
-  const queue = nextPiece(6);
-  const opener = chooseOpener(difficulty, rand());
-
-  for (let i = 0; i < pieces; i++) {
-    used = i;
-    const d = decide({
-      board: boardToRows(board), current: queue[0],
-      queue: queue.slice(1, 1 + Math.max(cfg.lookahead + 3, 4)),
-      hold, canHold, b2b, combo, incomingGarbage: incoming,
-      piecesPlaced, opener, difficulty, plan, rng: rand, wellColumn: wellCol,
-    });
-    if (!d) { dead = true; break; }
-    plan = d.plan;
-    wellCol = d.wellColumn;
-
-    if (d.useHold) {
-      holds++;
-      const sw = hold ?? queue[1];
-      hold = queue[0];
-      queue.splice(0, 1);
-      if (queue.length) queue.shift();
-      queue.unshift(sw);
-      canHold = false;
-    } else { queue.shift(); canHold = true; }
-    queue.push(...nextPiece(1));
-
-    const sim = simulate(board, d.placement);
-    board = sim.board;
-    piecesPlaced++;
-
-    if (sim.lines > 0) {
-      lines += sim.lines;
-      if (sim.spin) {
-        tspins++;
-        if (sim.lines === 3) tst++;
-      } else if (sim.lines === 4) quads++;
-      else if (sim.lines === 1) singles++;
-      else if (sim.lines === 2) doubles++;
-      else if (sim.lines === 3) triples++;
-      if (sim.perfectClear) {
-        pcs++;
-        if (sim.lines === 4) tetrisPcs++;
-      }
-      const paid = calculateGarbage(
-        sim.lines, sim.spin,
-        sim.lines === 4 || sim.spin ? b2b : 0,
-        combo >= 0 ? combo + 1 : 0,
-        sim.perfectClear,
-      );
-      sent += paid;
-      incoming = Math.max(0, incoming - paid);
-      combo = combo >= 0 ? combo + 1 : 0;
-      b2b = sim.lines === 4 || sim.spin ? b2b + 1 : 0;
-    } else combo = -1;
-
-    if (garbage > 0) {
-      incoming += garbage;
-      let guard = 0;
-      while (incoming >= 1 && guard++ < 40) {
-        const out = new Uint8Array(COLS * ROWS);
-        for (let y = 0; y < ROWS - 1; y++) for (let x = 0; x < COLS; x++) out[y * COLS + x] = board[(y + 1) * COLS + x];
-        const hole = Math.floor(rand() * COLS);
-        for (let x = 0; x < COLS; x++) out[(ROWS - 1) * COLS + x] = x === hole ? 0 : 8;
-        board = out;
-        incoming -= 1;
-      }
+const holesOf = (b: number[][]) => {
+  let h = 0;
+  for (let x = 0; x < COLS; x++) {
+    let covered = false;
+    for (let y = 0; y < ROWS; y++) {
+      if (b[y][x] !== 0) covered = true;
+      else if (covered) h++;
     }
-
-    maxH = Math.max(maxH, maxHeightOf(board));
-    if (maxHeightOf(board) >= ROWS - 1) { dead = true; used = i + 1; break; }
   }
+  return h;
+};
 
-  return {
-    pieces: dead ? used : pieces, lines, sent, quads, tspins, tst, pcs, tetrisPcs,
-    singles, doubles, triples, holds, maxH, dead,
+export function playOut(difficulty: Difficulty, pieces: number, garbage = 0, seed = 811, preset?: BotPreset): Card {
+  const cfg = preset ?? DIFFICULTIES_CONFIG[difficulty];
+  const bag = makeBag(seed);
+  let rngState = (seed * 2654435761) >>> 0;
+  const rand = () => ((rngState = (rngState * 1664525 + 1013904223) >>> 0) / 0x100000000);
+
+  let board = emptyBoard();
+  let b2b = 0;
+  let combo = -1;
+  let hold: number | null = null;
+  let canHold = true;
+  let queue = bag(8);
+  let incoming = 0;
+  let dead = false;
+
+  const card: Card = {
+    pieces: 0, lines: 0, sent: 0, quads: 0, tspins: 0, tst: 0, pcs: 0,
+    singles: 0, doubles: 0, triples: 0, holds: 0, maxH: 0, holes: 0, dead: false, ms: 0, maxMs: 0,
   };
+
+  for (let n = 0; n < pieces && !dead; n++) {
+    const current = queue.shift() as number;
+    while (queue.length < 6) queue.push(...bag(1));
+
+    if (incoming > 0) {
+      board = applyGarbage(board, incoming, rand);
+      incoming = 0;
+    }
+
+    // top out if the spawn cell is occupied
+    const spawnX = Math.floor(COLS / 2) - Math.floor(SHAPES[current][0].length / 2);
+    if (collides(board, current, 0, spawnX, 0)) {
+      if (process.env.DEBUG_DEATH) console.log(`piece ${n}: spawn blocked (h=${heightOf(board)})`);
+      dead = true;
+      break;
+    }
+
+    const t0 = performance.now();
+    const decision = decide({
+      board,
+      current,
+      queue: queue.slice(0, cfg.previews),
+      hold,
+      canHold,
+      b2b,
+      combo,
+      incomingGarbage: 0,
+      difficulty,
+      preset: cfg,
+      rng: rand,
+    });
+    const dt = performance.now() - t0;
+    card.ms += dt;
+    if (dt > card.maxMs) card.maxMs = dt;
+
+    if (!decision) {
+      if (process.env.DEBUG_DEATH) console.log(`piece ${n}: no decision (h=${heightOf(board)})`);
+      dead = true;
+      break;
+    }
+
+    let type = current;
+    if (decision.useHold && canHold) {
+      card.holds++;
+      if (hold === null) {
+        hold = current;
+        type = queue.shift() as number;
+        while (queue.length < 6) queue.push(...bag(1));
+      } else {
+        const swap = hold;
+        hold = current;
+        type = swap;
+      }
+      canHold = false;
+    }
+
+    const { x, y, rotation, spin } = decision.placement;
+    const matrix = matrixFor(type, rotation);
+    if (collides(board, type, rotation, x, y)) {
+      if (process.env.DEBUG_DEATH) {
+        console.log(`piece ${n}: illegal placement type=${type} (cur=${current} hold=${hold} useHold=${decision.useHold}) x=${x} y=${y} r=${rotation} h=${heightOf(board)}`);
+        console.log(board.map((r, i) => `${String(i).padStart(2)} ${r.map(v => v ? '#' : '.').join('')}`).join('\n'));
+      }
+      // the decision was not applicable to the live board — treat it as a death
+      // so the simulation never silently cheats
+      dead = true;
+      break;
+    }
+    merge(board, matrix, x, y);
+
+    // clear
+    let cleared = 0;
+    for (let yy = ROWS - 1; yy >= 0; yy--) {
+      if (board[yy].every(v => v !== 0)) {
+        board.splice(yy, 1);
+        board.unshift(new Array(COLS).fill(0));
+        cleared++;
+        yy++;
+      }
+    }
+
+    if (cleared > 0) {
+      card.lines += cleared;
+      combo++;
+      if (cleared === 1) card.singles++;
+      else if (cleared === 2) card.doubles++;
+      else if (cleared === 3) card.triples++;
+      else card.quads++;
+      if (spin) card.tspins++;
+      if (spin === 'normal' && cleared === 3) card.tst++;
+
+      const pc = board.every(row => row.every(v => v === 0));
+      if (pc) card.pcs++;
+
+      const b2bClear = cleared === 4 || spin !== null;
+      const attack = calculateGarbage(cleared, spin, b2bClear ? b2b : 0, Math.max(0, combo), pc);
+      card.sent += attack;
+      if (b2bClear) b2b++;
+      else b2b = 0;
+    } else {
+      combo = -1;
+    }
+    // Garbage arrives at a fixed rate per piece, like an opponent's pressure.
+    incoming += Math.round(garbage);
+
+    card.pieces++;
+    card.maxH = Math.max(card.maxH, heightOf(board));
+    canHold = true;
+  }
+
+  card.dead = dead;
+  card.holes = holesOf(board);
+  return card;
 }
 
-if (process.argv[1].endsWith('scorecard.ts')) {
-  const N = Number(process.argv[2] ?? 400);
-  const g = Number(process.argv[3] ?? 0);
-  const seeds = [811, 997, 1231, 4242, 555];
-  console.log(`\n=== ${N} pieces, ${g} garbage/piece, ${seeds.length} seeds ===`);
-  for (const d of DIFFICULTIES) {
-    let s = 0, l = 0, q = 0, ts = 0, tst = 0, pc = 0, tpc = 0, deaths = 0, mh = 0, hd = 0, pi = 0;
-    for (const seed of seeds) {
-      const c = playOut(d, N, g, seed);
-      s += c.sent; l += c.lines; q += c.quads; ts += c.tspins; tst += c.tst;
-      pc += c.pcs; tpc += c.tetrisPcs; hd += c.holds;
-      if (c.dead) deaths++;
-      mh = Math.max(mh, c.maxH);
-      pi += c.pieces;
+function collides(board: number[][], type: number, rotation: number, x: number, y: number): boolean {
+  const m = matrixFor(type, rotation);
+  for (let yy = 0; yy < m.length; yy++) {
+    for (let xx = 0; xx < m[yy].length; xx++) {
+      if (m[yy][xx] === 0) continue;
+      const by = y + yy;
+      const bx = x + xx;
+      if (by < 0) continue;
+      if (bx < 0 || bx >= COLS || by >= ROWS) return true;
+      if (board[by][bx] !== 0) return true;
     }
-    console.log(
-      `${d.padEnd(7)} pieces=${Math.round(pi / seeds.length)} deaths=${deaths}/${seeds.length} ` +
-      `lines=${l} sent=${s} (${(s / (seeds.length * N)).toFixed(2)}/pc) ` +
-      `quad=${q} ts=${ts} tst=${tst} pc=${pc} tetrisPC=${tpc} holds=${hd} maxH=${mh}`,
-    );
   }
-  console.log();
+  return false;
 }
+
+function merge(board: number[][], m: number[][], x: number, y: number) {
+  m.forEach((row, yy) => row.forEach((v, x2) => {
+    if (v && board[y + yy]) board[y + yy][x + x2] = v;
+  }));
+}
+
+function applyGarbage(board: number[][], lines: number, rand: () => number) {
+  const b = board.map(r => [...r]);
+  for (let i = 0; i < lines; i++) {
+    b.shift();
+    const hole = Math.floor(rand() * COLS);
+    const row = new Array(COLS).fill(8);
+    row[hole] = 0;
+    b.push(row);
+  }
+  return b;
+}
+
+/* ------------------------------------------------------------------ */
+
+const args = process.argv.slice(2);
+const PIECES = Number(args[0] ?? 400);
+const GARBAGE = Number(args[1] ?? 0);
+const SEEDS = [811, 1234, 5678, 99, 4242];
+
+const rows = [] as { difficulty: Difficulty; card: Card; deaths: number }[];
+for (const difficulty of DIFFICULTIES) {
+  let cards: Card[] = [];
+  for (const seed of SEEDS) cards.push(playOut(difficulty, PIECES, GARBAGE, seed));
+  const sum = cards.reduce((a, c) => ({
+    ...a,
+    pieces: a.pieces + c.pieces,
+    lines: a.lines + c.lines,
+    sent: a.sent + c.sent,
+    quads: a.quads + c.quads,
+    tspins: a.tspins + c.tspins,
+    tst: a.tst + c.tst,
+    pcs: a.pcs + c.pcs,
+    singles: a.singles + c.singles,
+    doubles: a.doubles + c.doubles,
+    triples: a.triples + c.triples,
+    holds: a.holds + c.holds,
+    maxH: Math.max(a.maxH, c.maxH),
+    holes: a.holes + c.holes,
+    dead: a.dead || c.dead,
+    ms: a.ms + c.ms,
+    maxMs: Math.max(a.maxMs, c.maxMs),
+  }), { ...cards[0], pieces: 0, lines: 0, sent: 0, quads: 0, tspins: 0, tst: 0, pcs: 0, singles: 0, doubles: 0, triples: 0, holds: 0, maxH: 0, holes: 0, dead: false, ms: 0, maxMs: 0 } as Card);
+  const deaths = cards.filter(c => c.dead).length;
+  rows.push({ difficulty, card: sum, deaths });
+}
+
+console.log(`\n=== ${PIECES} pieces x ${SEEDS.length} seeds, ${GARBAGE} garbage/piece ===`);
+console.log('level    pieces deaths  lines   sent  sent/pc  tetris  tspin  tst   pc  maxH  holes  avg ms  max ms');
+for (const { difficulty, card, deaths } of rows) {
+  const per = card.sent / Math.max(1, card.pieces);
+  console.log(
+    `${difficulty.padEnd(8)} ${String(card.pieces).padStart(6)} ${String(deaths).padStart(6)} ` +
+    `${String(card.lines).padStart(6)} ${String(card.sent).padStart(6)} ${per.toFixed(3).padStart(8)} ` +
+    `${String(card.quads).padStart(7)} ${String(card.tspins).padStart(6)} ${String(card.tst).padStart(4)} ${String(card.pcs).padStart(4)} ` +
+    `${String(card.maxH).padStart(5)} ${String(Math.round(card.holes / SEEDS.length)).padStart(6)} ` +
+    `${(card.ms / Math.max(1, card.pieces)).toFixed(1).padStart(8)} ${card.maxMs.toFixed(1).padStart(7)}`,
+  );
+}
+console.log();

@@ -2,19 +2,12 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { Play, RotateCcw, Settings, X, Download, Upload } from 'lucide-react';
 import { calculateGarbage } from './attackTable';
 import {
-  boardToRows,
-  simulate as aiSimulate,
-} from './ai/engine';
-import {
   Difficulty,
   DIFFICULTIES,
   DIFFICULTY_LABELS,
-  OPENER_NAMES,
-  OpenerGoal,
-  chooseOpener,
+  DIFFICULTY_NOTES,
   decide as aiDecide,
-} from './ai/strategy';
-import type { Plan } from './ai/planner';
+} from './ai';
 
 const COLS = 10;
 const ROWS = 20;
@@ -368,15 +361,6 @@ export default function App() {
   const aiHoldRef = useRef<number | null>(null);
   const aiCanHoldRef = useRef(true);
   const p1CanHoldRef = useRef(true);
-  const p1PlanRef = useRef<Plan | null>(null);
-  const aiPlanRef = useRef<Plan | null>(null);
-  const p1OpenerRef = useRef<OpenerGoal | null>(null);
-  const aiOpenerRef = useRef<OpenerGoal | null>(null);
-  const p1PiecesPlacedRef = useRef(0);
-  const aiPiecesPlacedRef = useRef(0);
-  // The I-well each brain is currently building around (-1 = none chosen yet).
-  const p1WellColumnRef = useRef(-1);
-  const aiWellColumnRef = useRef(-1);
   const [aiStrategy, setAiStrategy] = useState<{ label: string; detail: string } | null>(null);
   const aiStrategyRef = useRef<{ label: string; detail: string } | null>(null);
   const aiDecisionIdRef = useRef(0);
@@ -835,77 +819,52 @@ export default function App() {
   }, [getPieceFromSequence]);
 
   /**
-   * Runs the AI planner for a board and returns the target the piece must reach.
+   * Runs the Zetris/MisaMino search for a board and returns the move to play.
    *
-   * `side` is 'p1' (the AI autoplaying the player board) or 'ai' (the opponent).
-   * Both use the same engine; they only differ in which state they read.
+   * Both boards share this; they only differ in which state they read.
    */
-  const planAiMove = useCallback((
-    side: 'p1' | 'ai',
-    board: number[][],
-    pieceType: number,
-    queue: number[],
-    hold: number | null,
-    canHold: boolean,
-    b2b: number,
-    combo: number,
-    incomingGarbage: number,
-    difficulty: Difficulty,
-    plan: Plan | null,
-    piecesPlaced: number,
-    opener: OpenerGoal | null,
-    wellColumn: number,
-  ) => {
-    const decision = aiDecide({
-      board,
-      current: pieceType,
-      queue,
-      hold,
-      canHold,
-      b2b,
-      combo,
-      incomingGarbage,
-      piecesPlaced,
-      opener,
-      difficulty,
-      plan,
-      wellColumn,
+  const planAiMove = useCallback((args: {
+    board: number[][];
+    pieceType: number;
+    queue: number[];
+    hold: number | null;
+    canHold: boolean;
+    b2b: number;
+    combo: number;
+    incomingGarbage: number;
+    difficulty: Difficulty;
+  }) => {
+    return aiDecide({
+      board: args.board,
+      current: args.pieceType,
+      queue: args.queue,
+      hold: args.hold,
+      canHold: args.canHold,
+      b2b: args.b2b,
+      combo: args.combo,
+      incomingGarbage: args.incomingGarbage,
+      difficulty: args.difficulty,
       // Decision time tracks the AI's speed: at 10 PPS there are only 100 ms per
       // piece, so a heavy search must thin out rather than stutter the frame.
       timeBudgetMs: Math.max(8, Math.min(45, (1000 / Math.max(0.5, aiPpsRef.current)) * 0.6)),
     });
-    if (!decision) return null;
-
-    return {
-      side,
-      placement: decision.placement,
-      useHold: decision.useHold,
-      plan: decision.plan,
-      label: decision.label,
-      intent: decision.intent,
-      wellColumn: decision.wellColumn,
-    };
   }, []);
 
 
 /**
- * Resolves the exact board position for an AI target.
+ * Resolves the exact board position the piece is teleported to.
  *
- * The AI works on a flat board model, so its `y` is an absolute board row. The
- * game spawns pieces at row 0 and applies targets directly, so this recomputes the
- * resting row from the live board and the target matrix: the AI's intent (column,
- * rotation) is preserved while the row is guaranteed to be a real resting place.
+ * The search reports a real resting row, so it is used verbatim when it is legal
+ * on the live board — that is what lets tucks and T-spins land exactly where the
+ * AI planned them. If anything drifted, the matrix is dropped from above instead
+ * so the bot can never place a piece inside the stack.
  */
-const resolveTargetPosition = (
+const resolveAiTarget = (
   board: number[][],
-  typeId: number,
-  rotation: number,
+  matrix: number[][],
   targetX: number,
+  targetY: number,
 ) => {
-  let matrix = SHAPES[typeId];
-  for (let i = 0; i < rotation; i++) matrix = rotateMatrix(matrix, 1);
-  const piece = { matrix, x: targetX, y: 0 } as { matrix: number[][]; x: number; y: number };
-
   const collidesAt = (py: number) => {
     for (let yy = 0; yy < matrix.length; yy++) {
       for (let xx = 0; xx < matrix[yy].length; xx++) {
@@ -920,11 +879,11 @@ const resolveTargetPosition = (
     return false;
   };
 
-  // Start above the board, exactly like a hard drop from the spawn row, so the
-  // result is always the topmost resting place (the same one the AI planned).
-  piece.y = -matrix.length;
-  while (!collidesAt(piece.y + 1)) piece.y++;
-  return { x: targetX, y: piece.y };
+  if (collidesAt(targetY)) return { x: targetX, y: targetY };
+
+  let y = -matrix.length;
+  while (!collidesAt(y + 1)) y++;
+  return { x: targetX, y };
 };
 
   const spawnPiece = useCallback((specificTypeId?: number) => {
@@ -971,27 +930,21 @@ const resolveTargetPosition = (
   /** Recompute the autopilot target for the piece currently in play (P1). */
   const planP1Move = useCallback(() => {
     if (!pieceRef.current) return;
-    const decision = planAiMove(
-      'p1',
-      boardRef.current,
-      pieceRef.current.typeId,
-      nextPiecesRef.current.slice(0, 4),
-      heldPiece,
-      p1CanHoldRef.current,
-      p1B2bCounterRef.current,
-      p1ComboRef.current,
-      p1GarbageQueueRef.current,
-      aiDifficultyRef.current,
-      p1PlanRef.current,
-      p1PiecesPlacedRef.current,
-      p1OpenerRef.current,
-      p1WellColumnRef.current,
-    );
+    const decision = planAiMove({
+      board: boardRef.current,
+      pieceType: pieceRef.current.typeId,
+      queue: nextPiecesRef.current.slice(0, 5),
+      hold: heldPiece,
+      canHold: p1CanHoldRef.current,
+      b2b: p1B2bCounterRef.current,
+      combo: p1ComboRef.current,
+      incomingGarbage: p1GarbageQueueRef.current,
+      difficulty: aiDifficultyRef.current,
+    });
     if (!decision) {
       p1AiTargetRef.current = null;
       return;
     }
-    p1WellColumnRef.current = decision.wellColumn;
     p1AiTargetRef.current = {
       x: decision.placement.x,
       y: decision.placement.y,
@@ -999,35 +952,27 @@ const resolveTargetPosition = (
       lastMove: null,
       spin: decision.placement.spin,
       useHold: decision.useHold,
-      nextType: nextPiecesRef.current[0],
     };
-    p1PlanRef.current = decision.plan;
   }, [planAiMove, heldPiece]);
 
   /** Recompute the opponent's move for the piece currently in play. */
   const planAiOpponentMove = useCallback(() => {
     if (!aiPieceRef.current) return;
-    const decision = planAiMove(
-      'ai',
-      aiBoardRef.current,
-      aiPieceRef.current.typeId,
-      aiNextPiecesRef.current.slice(0, 4),
-      aiHoldRef.current,
-      aiCanHoldRef.current,
-      aiB2bCounterRef.current,
-      aiComboRef.current,
-      aiGarbageQueueRef.current,
-      aiDifficultyRef.current,
-      aiPlanRef.current,
-      aiPiecesPlacedRef.current,
-      aiOpenerRef.current,
-      aiWellColumnRef.current,
-    );
+    const decision = planAiMove({
+      board: aiBoardRef.current,
+      pieceType: aiPieceRef.current.typeId,
+      queue: aiNextPiecesRef.current.slice(0, 5),
+      hold: aiHoldRef.current,
+      canHold: aiCanHoldRef.current,
+      b2b: aiB2bCounterRef.current,
+      combo: aiComboRef.current,
+      incomingGarbage: aiGarbageQueueRef.current,
+      difficulty: aiDifficultyRef.current,
+    });
     if (!decision) {
       aiTargetRef.current = null;
       return;
     }
-    aiWellColumnRef.current = decision.wellColumn;
     aiTargetRef.current = {
       x: decision.placement.x,
       y: decision.placement.y,
@@ -1036,7 +981,6 @@ const resolveTargetPosition = (
       spin: decision.placement.spin,
       useHold: decision.useHold,
     };
-    aiPlanRef.current = decision.plan;
     aiStrategyRef.current = {
       label: decision.label || decision.intent,
       detail: aiDifficultyRef.current,
@@ -1094,7 +1038,6 @@ const resolveTargetPosition = (
     
     setHasHeldBoth(false);
     p1CanHoldRef.current = true;
-    p1PiecesPlacedRef.current++;
     p1AiTargetRef.current = null;
     spawnPiece();
   }, [merge, sweep, spawnPiece, setHasHeldBoth]);
@@ -1112,7 +1055,6 @@ const resolveTargetPosition = (
     }
 
     aiCanHoldRef.current = true;
-    aiPiecesPlacedRef.current++;
     aiTargetRef.current = null;
     aiSpawnPiece();
   }, [merge, aiSweep, aiSpawnPiece]);
@@ -1469,16 +1411,17 @@ const resolveTargetPosition = (
               piece.rotationState = target.rotation;
               let matrix = SHAPES[piece.typeId];
               for (let i = 0; i < target.rotation; i++) matrix = rotateMatrix(matrix, 1);
-              const at = resolveTargetPosition(boardRef.current, piece.typeId, target.rotation, target.x);
+              const at = resolveAiTarget(boardRef.current, matrix, target.x, target.y);
               piece.matrix = matrix;
               piece.x = at.x;
               piece.y = at.y;
 
               // A tuck placement is only reachable with a kick, and the corner
-              // rule still has the final say, so mark it as the 180 kick so a
-              // finished T-spin always registers as 'normal'.
+              // rule still has the final say. kickIndex 4 registers a finished
+              // T-spin as 'normal' (kickIndex 0 lets the corner rule decide a
+              // mini), matching how the search scored the move.
               p1LastMoveRef.current = target.spin
-                ? { type: 'rotate', kickIndex: 4 }
+                ? { type: 'rotate', kickIndex: target.spin === 'mini' ? 0 : 4 }
                 : { type: 'hardDrop' };
               lockPiece();
             }
@@ -1558,13 +1501,13 @@ const resolveTargetPosition = (
               piece.rotationState = target.rotation;
               let matrix = SHAPES[piece.typeId];
               for (let i = 0; i < target.rotation; i++) matrix = rotateMatrix(matrix, 1);
-              const at = resolveTargetPosition(aiBoardRef.current, piece.typeId, target.rotation, target.x);
+              const at = resolveAiTarget(aiBoardRef.current, matrix, target.x, target.y);
               piece.matrix = matrix;
               piece.x = at.x;
               piece.y = at.y;
 
               aiLastMoveRef.current = target.spin
-                ? { type: 'rotate', kickIndex: 4 }
+                ? { type: 'rotate', kickIndex: target.spin === 'mini' ? 0 : 4 }
                 : { type: 'hardDrop' };
               aiLockPiece();
             }
@@ -1599,22 +1542,12 @@ const resolveTargetPosition = (
     // AI brains
     p1AiTargetRef.current = null;
     aiTargetRef.current = null;
-    p1PlanRef.current = null;
-    aiPlanRef.current = null;
-    p1PiecesPlacedRef.current = 0;
-    aiPiecesPlacedRef.current = 0;
-    p1WellColumnRef.current = -1;
-    aiWellColumnRef.current = -1;
     p1CanHoldRef.current = true;
     aiCanHoldRef.current = true;
     aiHoldRef.current = null;
     setAiHold(null);
     aiStrategyRef.current = null;
     setAiStrategy(null);
-
-    // Hard/expert open with a known opener; easy/medium just play.
-    p1OpenerRef.current = chooseOpener(aiDifficultyRef.current);
-    aiOpenerRef.current = chooseOpener(aiDifficultyRef.current);
 
     p1AiTimerRef.current = 0;
     aiTimerRef.current = 0;
@@ -2040,15 +1973,9 @@ const resolveTargetPosition = (
                     onChange={e => {
                       const next = e.target.value as Difficulty;
                       setAiDifficulty(next);
-                      // Restart the opener repertoire for the new level.
-                      p1OpenerRef.current = chooseOpener(next);
-                      aiOpenerRef.current = chooseOpener(next);
-                      p1PlanRef.current = null;
-                      aiPlanRef.current = null;
+                      // Drop the cached plan; the next spawn re-plans at the new level.
                       p1AiTargetRef.current = null;
                       aiTargetRef.current = null;
-                      p1WellColumnRef.current = -1;
-                      aiWellColumnRef.current = -1;
                     }}
                     className="w-full bg-slate-800 text-white border border-slate-700 rounded-lg p-1.5 text-sm outline-none focus:border-cyan-500"
                   >
@@ -2057,16 +1984,11 @@ const resolveTargetPosition = (
                     ))}
                   </select>
                   <p className="text-[11px] leading-snug text-slate-500 mt-2">
-                    {aiDifficulty === 'easy' && 'Casual but tidy: flat stack, grinds singles and doubles.'}
-                    {aiDifficulty === 'medium' && 'Solid ladder play: keeps an I-well, tetrises on purpose.'}
-                    {aiDifficulty === 'hard' && 'Openers, T-spins, tetrises and all clears, two moves ahead.'}
-                    {aiDifficulty === 'expert' && 'Three moves ahead: T-spin triples, deep all-clear hunting.'}
+                    {DIFFICULTY_NOTES[aiDifficulty]}
                   </p>
-                  {(aiDifficulty === 'hard' || aiDifficulty === 'expert') && (
-                    <p className="text-[11px] leading-snug text-slate-600 mt-1">
-                      Opens with: {OPENER_NAMES[aiDifficulty].join(', ')}
-                    </p>
-                  )}
+                  <p className="text-[11px] leading-snug text-slate-600 mt-1">
+                    Same search as Zetris: MisaMino beam search over the piece queue.
+                  </p>
                 </div>
 
                 <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-2 py-1.5">
