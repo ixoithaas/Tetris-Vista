@@ -188,6 +188,42 @@ function loadBoard(field: Field, rows: number[][]): void {
 }
 
 /**
+ * Where the renderer should put a piece it has been told to place at `(x, y)`.
+ *
+ * The search reports a row the piece can really rest on, including the tucked
+ * rows that only a spin reaches, so that row is used verbatim when it fits the
+ * live board. Only if it does not (a stale plan, or a piece spawned into a
+ * different board) does this fall back to dropping the matrix from above, so the
+ * game never places a piece inside the stack.
+ */
+export function resolveTarget(
+  board: number[][],
+  matrix: number[][],
+  x: number,
+  y: number,
+): { x: number; y: number } {
+  const fits = (py: number) => {
+    for (let yy = 0; yy < matrix.length; yy++) {
+      for (let xx = 0; xx < matrix[yy].length; xx++) {
+        if (matrix[yy][xx] === 0) continue;
+        const by = py + yy;
+        const bx = x + xx;
+        if (by < 0) continue;
+        if (bx < 0 || bx >= COLS || by >= board.length) return false;
+        if (board[by] && board[by][bx] !== 0) return false;
+      }
+    }
+    return true;
+  };
+
+  if (fits(y)) return { x, y };
+
+  let py = -matrix.length;
+  while (!fits(py + 1)) py++;
+  return { x, y: py };
+}
+
+/**
  * Converts a search move into a placement the renderer can apply.
  *
  * The search works in the field's row frame (row 1 = the game's row 0), so this

@@ -13,7 +13,7 @@ import { DEFAULT_PARAM } from '../src/ai/evaluate';
 import { search, wallKickValue } from '../src/ai/search';
 import { DIFFICULTIES_CONFIG } from '../src/ai/params';
 import { calculateGarbage } from '../src/attackTable';
-import { decide } from '../src/ai';
+import { decide, resolveTarget } from '../src/ai';
 
 let fails = 0;
 const check = (name: string, ok: boolean, extra = '') => {
@@ -170,6 +170,46 @@ console.log('\n== evaluation ==');
   const eFlat = evaluate(out, DEFAULT_PARAM, flat, flat, 3, 0, 0, 0, 0, 0, 0, -1, 14, 0);
   const eRough = evaluate(out, DEFAULT_PARAM, rough, rough, 3, 0, 0, 0, 0, 0, 0, -1, 14, 0);
   check('a flat stack beats a jagged one', eFlat < eRough, `${eFlat} < ${eRough}`);
+}
+
+console.log('\n== placement hand-off ==');
+
+{
+  // Find a placement the search reports that a plain drop could not reach: those
+  // rows only exist because of a kick, and the game has to use the row it is
+  // given or the piece lands on top of the slot it was aimed at.
+  let seed = 1337;
+  const rand = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 0x100000000);
+  const dropRow = (field: Field, x: number, spin: number) => {
+    const gem = getGem(6, spin);
+    let py = -4;
+    while (!field.isCollide(x, py + 1, gem)) py++;
+    return py;
+  };
+
+  let found: { x: number; y: number; spin: number; field: Field } | null = null;
+  for (let attempt = 0; attempt < 400 && !found; attempt++) {
+    const field = new Field();
+    for (let y = 15; y <= 20; y++) {
+      let bits = 0;
+      for (let x = 0; x < COLS; x++) if (rand() < 0.55) bits |= 1 << x;
+      field.setRow(y, bits);
+    }
+    for (const m of genMoves(field, 6, GEM_BEG_X[6], GEM_BEG_Y, 0, true)) {
+      if (m.y !== dropRow(field, m.x, m.spin)) { found = { ...m, field }; break; }
+    }
+  }
+
+  check('the search reports rows a plain drop would not reach', !!found,
+    found ? `x=${found.x} spin=${found.spin} y=${found.y} (drop would be ${dropRow(found.field, found.x, found.spin)})` : 'none found');
+
+  if (found) {
+    let matrix = SHAPES[6];
+    for (let i = 0; i < found.spin; i++) matrix = rotateMatrix(matrix, 1);
+    const placed = resolveTarget(found.field.toGameRows(), matrix, found.x, found.y - 1);
+    check('the hand-off keeps the row the search asked for', placed.y === found.y - 1,
+      `asked ${found.y - 1}, got ${placed.y}`);
+  }
 }
 
 console.log('\n== search ==');
