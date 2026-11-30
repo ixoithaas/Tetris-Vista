@@ -6,7 +6,7 @@
  * null whenever the pad is not in slot 0 — input and rebinding both went dead
  * with no error anywhere.
  */
-import { getPrimaryGamepad, pressedButtons, probeGamepad } from '../src/gamepad';
+import { buttonLabel, getPrimaryGamepad, pressedButtons, probeGamepad } from '../src/gamepad';
 
 let fails = 0;
 const check = (name: string, ok: boolean, extra = '') => {
@@ -66,6 +66,12 @@ withGamepads([null, pad('DualSense', true), null, null]);
   const probe = probeGamepad();
   check('a working pad is reported with its id', probe.status === 'ok' && probe.pad.id === 'DualSense');
 }
+
+console.log('\n== button labels ==');
+check('standard mapping gets names', buttonLabel(1, 'standard') === 'B (1)', buttonLabel(1, 'standard'));
+check('d-pad gets names', buttonLabel(12, 'standard') === 'D-pad up (12)');
+check('a non-standard pad falls back to the number', buttonLabel(1, '') === 'Button 1');
+check('an out-of-range index falls back too', buttonLabel(20, 'standard') === 'Button 20');
 
 console.log('\n== pressed buttons ==');
 withGamepads([pad('Xbox', true, [0, 4])]);

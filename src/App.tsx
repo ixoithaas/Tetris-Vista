@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { Play, RotateCcw, Settings, X, Download, Upload } from 'lucide-react';
 import { calculateGarbage } from './attackTable';
-import { GamepadProbe, getPrimaryGamepad, pressedButtons, probeGamepad } from './gamepad';
+import { GamepadProbe, buttonLabel, getPrimaryGamepad, pressedButtons, probeGamepad } from './gamepad';
 import {
   Difficulty,
   DIFFICULTIES,
@@ -49,15 +49,25 @@ const DEFAULT_KEYBINDINGS = {
   hold: 'c'
 };
 
+/**
+ * Defaults for a standard-mapping pad (Xbox / DualShock, which is what most
+ * controllers report). Index numbers are the W3C "standard gamepad" layout:
+ * 0 A/Cross, 1 B/Circle, 2 X/Square, 3 Y/Triangle, 4 LB/L1, 5 RB/R1,
+ * 12-14 D-pad up/down/left, 15 D-pad right.
+ *
+ * Clockwise on B, anticlockwise on A, 180 on X, hold on the right bumper, and
+ * the D-pad for movement — the layout that matches what players expect from a
+ * pad rather than the keyboard's Z/X/C.
+ */
 const DEFAULT_GAMEPAD_BINDINGS = {
   moveLeft: 14, // D-pad Left
   moveRight: 15, // D-pad Right
   softDrop: 13, // D-pad Down
   hardDrop: 12, // D-pad Up
-  rotate: 0,    // A / Cross
-  rotateAntiClockwise: 2, // X / Square
-  rotate180: 3, // Y / Triangle
-  hold: 4       // L1 / LB
+  rotate: 1,    // B / Circle
+  rotateAntiClockwise: 0, // A / Cross
+  rotate180: 2, // X / Square
+  hold: 5       // RB / R1
 };
 
 const DEFAULT_HANDLING = {
@@ -325,9 +335,15 @@ export default function App() {
   
   const [gamepadBindings, setGamepadBindings] = useState(DEFAULT_GAMEPAD_BINDINGS);
   const [listeningGamepadKey, setListeningGamepadKey] = useState<string | null>(null);
-  const [gamepadInfo, setGamepadInfo] = useState<{ probe: GamepadProbe['status']; id: string | null; pressed: number[] }>({
+  const [gamepadInfo, setGamepadInfo] = useState<{
+    probe: GamepadProbe['status'];
+    id: string | null;
+    mapping: string | null;
+    pressed: number[];
+  }>({
     probe: 'none',
     id: null,
+    mapping: null,
     pressed: [],
   });
   const padPressedRef = useRef<Set<number>>(new Set());
@@ -1759,10 +1775,10 @@ export default function App() {
       const gp = probe.status === 'ok' ? probe.pad : null;
       const pressed = pressedButtons(gp);
 
-      const key = `${probe.status}|${gp ? gp.id : ''}|${pressed.join(',')}`;
+      const key = `${probe.status}|${gp ? gp.id : ''}|${gp ? gp.mapping : ''}|${pressed.join(',')}`;
       if (key !== lastKey) {
         lastKey = key;
-        setGamepadInfo({ probe: probe.status, id: gp ? gp.id : null, pressed });
+        setGamepadInfo({ probe: probe.status, id: gp ? gp.id : null, mapping: gp ? gp.mapping : null, pressed });
         // Bind on the rising edge only, so a button held down when the row was
         // clicked does not immediately claim the binding.
         if (gp && listeningGamepadKey) {
@@ -2238,13 +2254,15 @@ export default function App() {
                           : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
                       }`}
                     >
-                      {listeningGamepadKey === action ? 'Press button...' : `Button ${btnIndex}`}
+                      {listeningGamepadKey === action
+                        ? 'Press button...'
+                        : buttonLabel(Number(btnIndex), gamepadInfo.mapping)}
                     </button>
                   </div>
                 ))}
                 <p className="text-[11px] leading-snug text-slate-500">
                   Click a row, then press the button you want on the controller. Sticks are always
-                  bound to movement.
+                  bound to movement. Xbox-style layout: A/B/X/Y, LB/RB, D-pad.
                 </p>
               </div>
             )}
