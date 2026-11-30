@@ -296,6 +296,15 @@ export default function App() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'keyboard' | 'gamepad' | 'handling'>('keyboard');
   
+  /**
+   * `versus` is the two-board battle; `solo` is one board with no opponent, no
+   * garbage and nothing to do but stack (a marathon run).
+   */
+  const [gameMode, setGameMode] = useState<'versus' | 'solo'>('versus');
+  const gameModeRef = useRef(gameMode);
+  useEffect(() => { gameModeRef.current = gameMode; }, [gameMode]);
+  const [lines, setLines] = useState(0);
+
   const [isAiEnabled, setIsAiEnabled] = useState(false);
   const isAiEnabledRef = useRef(isAiEnabled);
   useEffect(() => { isAiEnabledRef.current = isAiEnabled; }, [isAiEnabled]);
@@ -707,7 +716,7 @@ export default function App() {
         }
       }
       
-      if (remainingGarbage > 0) {
+      if (remainingGarbage > 0 && gameModeRef.current !== 'solo') {
         aiGarbageQueueRef.current += remainingGarbage;
       }
       setAiGarbage(aiGarbageQueueRef.current);
@@ -720,6 +729,7 @@ export default function App() {
       setScore(prev => prev + newScore);
       playClearSound();
     }
+    if (linesCleared > 0) setLines(prev => prev + linesCleared);
   }, []);
 
   const aiSweep = useCallback(() => {
@@ -1357,7 +1367,8 @@ export default function App() {
   }, [playerMove, playerDrop, playerHardDrop, playerRotate, playerHold, playerSoftDropToBottom, gamepadBindings, showSettings, handling.sdf]);
 
   const update = useCallback((time = 0) => {
-    if (!isPlayingRef.current || (gameOverRef.current && aiGameOverRef.current)) return;
+    const solo = gameModeRef.current === 'solo';
+    if (!isPlayingRef.current || (gameOverRef.current && (solo || aiGameOverRef.current))) return;
     
     const deltaTime = time - lastTimeRef.current;
     lastTimeRef.current = time;
@@ -1465,7 +1476,7 @@ export default function App() {
     }
 
     // AI Update
-    if (!aiGameOverRef.current) {
+    if (!solo && !aiGameOverRef.current) {
       if (aiPieceRef.current) {
         if (!aiTargetRef.current || aiPlanGarbageRef.current !== aiGarbageQueueRef.current) planAiOpponentMove();
         if (aiTargetRef.current) {
@@ -1503,6 +1514,14 @@ export default function App() {
     requestRef.current = requestAnimationFrame(update);
   }, [draw, playerDrop, pollGamepad, playerMove, playerSoftDropToBottom, handling, lockPiece, collide, playerRotate, playerHardDrop, playerHold, aiRotate, aiMove, aiHardDrop, aiLockPiece, aiHoldPiece, planP1Move, planAiOpponentMove]);
 
+  /** Switching mode mid-run restarts into it; otherwise it just arms the next run. */
+  const changeMode = (mode: 'versus' | 'solo') => {
+    if (mode === gameMode) return;
+    setGameMode(mode);
+    gameModeRef.current = mode;
+    if (isPlayingRef.current || gameOverRef.current || aiGameOverRef.current) startGame();
+  };
+
   const startGame = () => {
     pieceSequenceRef.current = [];
     p1PieceIndexRef.current = 0;
@@ -1513,6 +1532,7 @@ export default function App() {
 
     setScore(0);
     setAiScore(0);
+    setLines(0);
 
     setGameOver(false);
     setAiGameOver(false);
@@ -1560,10 +1580,11 @@ export default function App() {
     aiDropCounterRef.current = 0;
     
     initNextPieces();
-    aiInitNextPieces();
-
     spawnPiece();
-    aiSpawnPiece();
+    if (gameModeRef.current !== 'solo') {
+      aiInitNextPieces();
+      aiSpawnPiece();
+    }
 
     lastTimeRef.current = performance.now();
     dropCounterRef.current = 0;
@@ -1848,9 +1869,29 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center font-sans text-slate-100 p-4">
-      <div className="mb-8 text-center">
+      <div className="mb-6 flex flex-col items-center">
         <h1 className="text-5xl font-bold tracking-tight text-white mb-3">Tetris Battle</h1>
-        <p className="text-slate-400 text-lg">Play against the AI!</p>
+        <p className="text-slate-400 text-lg mb-4">
+          {gameMode === 'solo' ? 'Solo marathon — nothing but you and the stack.' : 'Play against the AI!'}
+        </p>
+        <div className="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1">
+          {([
+            { mode: 'versus' as const, label: 'Versus AI' },
+            { mode: 'solo' as const, label: 'Solo' },
+          ]).map(({ mode, label }) => (
+            <button
+              key={mode}
+              onClick={() => changeMode(mode)}
+              className={`px-5 py-2 rounded-lg text-sm font-semibold transition-colors ${
+                gameMode === mode
+                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/60'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
       
       <div className="flex flex-col xl:flex-row gap-8 items-center xl:items-start justify-center w-full max-w-[1400px]">
@@ -1867,10 +1908,17 @@ export default function App() {
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Score</h3>
               <div className="text-2xl font-mono font-bold text-cyan-400">{score}</div>
             </div>
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
-              <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
-              <div className="text-2xl font-mono font-bold text-red-500">{p1Garbage}</div>
-            </div>
+            {gameMode === 'solo' ? (
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Lines</h3>
+                <div className="text-2xl font-mono font-bold text-cyan-400">{lines}</div>
+              </div>
+            ) : (
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
+                <div className="text-2xl font-mono font-bold text-red-500">{p1Garbage}</div>
+              </div>
+            )}
           </div>
 
           <div className="relative bg-slate-900 p-4 rounded-3xl border-4 border-slate-800 shadow-2xl flex gap-3">
@@ -1895,6 +1943,9 @@ export default function App() {
               <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl">
                 <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
                 <p className="text-slate-300 text-lg">Score: {score}</p>
+                {gameMode === 'solo' && (
+                  <p className="text-slate-400 text-sm mt-1">{lines} lines</p>
+                )}
               </div>
             )}
           </div>
@@ -1983,14 +2034,16 @@ export default function App() {
                   </p>
                 </div>
 
-                <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-2 py-1.5">
-                  <div className="flex justify-between text-[11px]">
-                    <span className="text-slate-500">AI plan</span>
-                    <span className="text-cyan-400 font-mono truncate ml-2 max-w-[9rem] text-right">
-                      {aiStrategy?.label || 'thinking'}
-                    </span>
+                {gameMode === 'versus' && (
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-2 py-1.5">
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-slate-500">AI plan</span>
+                      <span className="text-cyan-400 font-mono truncate ml-2 max-w-[9rem] text-right">
+                        {aiStrategy?.label || 'thinking'}
+                      </span>
+                    </div>
                   </div>
-                </div>
+                )}
 
                 <div>
                   <div className="flex justify-between mb-1">
@@ -2013,58 +2066,60 @@ export default function App() {
         </div>
 
         {/* Player 2 (AI) Area */}
-        <div className="flex gap-4">
-          <div className="flex flex-col gap-4">
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
-              <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2 text-center">Hold</h3>
-              <div className="h-16 flex items-center justify-center">
-                {aiHold ? <MiniPiece typeId={aiHold} disabled={!aiCanHoldRef.current} /> : <span className="text-slate-600 text-sm">Empty</span>}
+        {gameMode === 'versus' && (
+          <div className="flex gap-4">
+            <div className="flex flex-col gap-4">
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2 text-center">Hold</h3>
+                <div className="h-16 flex items-center justify-center">
+                  {aiHold ? <MiniPiece typeId={aiHold} disabled={!aiCanHoldRef.current} /> : <span className="text-slate-600 text-sm">Empty</span>}
+                </div>
+              </div>
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
+                <div className="flex flex-col gap-6">
+                  {aiNextPieces.slice(0, 3).map((typeId, i) => (
+                    <div key={i} className="flex justify-center">
+                      <MiniPiece typeId={typeId} />
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
-              <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
-              <div className="flex flex-col gap-6">
-                {aiNextPieces.slice(0, 3).map((typeId, i) => (
-                  <div key={i} className="flex justify-center">
-                    <MiniPiece typeId={typeId} />
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
 
-          <div className="relative bg-slate-900 p-4 rounded-3xl border-4 border-slate-800 shadow-2xl flex gap-3">
-            <canvas
-              ref={aiCanvasRef}
-              width={COLS * BLOCK_SIZE}
-              height={ROWS * BLOCK_SIZE}
-              className="bg-slate-950 rounded-xl block"
-            />
-            <div className="w-3 bg-slate-950 rounded-full overflow-hidden flex flex-col justify-end border border-slate-800 relative">
-              <div 
-                className="bg-red-500 w-full transition-all duration-300 absolute bottom-0" 
-                style={{ height: `${Math.min(100, (aiGarbage / ROWS) * 100)}%` }}
+            <div className="relative bg-slate-900 p-4 rounded-3xl border-4 border-slate-800 shadow-2xl flex gap-3">
+              <canvas
+                ref={aiCanvasRef}
+                width={COLS * BLOCK_SIZE}
+                height={ROWS * BLOCK_SIZE}
+                className="bg-slate-950 rounded-xl block"
               />
-            </div>
-            {aiGameOver && (
-              <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl">
-                <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
-                <p className="text-slate-300 text-lg">Score: {aiScore}</p>
+              <div className="w-3 bg-slate-950 rounded-full overflow-hidden flex flex-col justify-end border border-slate-800 relative">
+                <div 
+                  className="bg-red-500 w-full transition-all duration-300 absolute bottom-0" 
+                  style={{ height: `${Math.min(100, (aiGarbage / ROWS) * 100)}%` }}
+                />
               </div>
-            )}
-          </div>
+              {aiGameOver && (
+                <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl">
+                  <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
+                  <p className="text-slate-300 text-lg">Score: {aiScore}</p>
+                </div>
+              )}
+            </div>
 
-          <div className="flex flex-col gap-4">
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
-              <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Score</h3>
-              <div className="text-2xl font-mono font-bold text-cyan-400">{aiScore}</div>
-            </div>
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
-              <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
-              <div className="text-2xl font-mono font-bold text-red-500">{aiGarbage}</div>
+            <div className="flex flex-col gap-4">
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Score</h3>
+                <div className="text-2xl font-mono font-bold text-cyan-400">{aiScore}</div>
+              </div>
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
+                <div className="text-2xl font-mono font-bold text-red-500">{aiGarbage}</div>
+              </div>
             </div>
           </div>
-        </div>
+        )}
       </div>
 
       {showSettings && (
