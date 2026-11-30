@@ -1,0 +1,23 @@
+# Netlify build settings for Tetris Vista.
+#
+# Pinned here so the site configuration cannot drift from the repository: the
+# app is a plain Vite SPA with no server and no environment variables, so the
+# only things that matter are the build command, the output folder, and the Node
+# version Vite expects.
+#
+# Deploy previews (one URL per pull request) are a Netlify setting, not a file:
+# Project configuration -> Build & deploy -> Deploy previews.
+
+[build]
+  command = "npm run build"
+  publish = "dist"
+
+[build.environment]
+  NODE_VERSION = "22"
+
+# Single page app: every path serves the shell. Static files still win over this
+# rule, so assets keep being served directly.
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
