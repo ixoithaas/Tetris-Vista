@@ -1,7 +1,15 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { Play, RotateCcw, Settings, X, Download, Upload } from 'lucide-react';
 import { calculateGarbage } from './attackTable';
-import { GamepadProbe, buttonLabel, getPrimaryGamepad, pressedButtons, probeGamepad } from './gamepad';
+import {
+  GamepadProbe,
+  buttonLabel,
+  detectPadFamily,
+  getPrimaryGamepad,
+  padFamilyName,
+  pressedButtons,
+  probeGamepad,
+} from './gamepad';
 import {
   Difficulty,
   DIFFICULTIES,
@@ -2225,6 +2233,9 @@ export default function App() {
                   {gamepadInfo.id ? (
                     <span>
                       Controller: <span className="font-mono">{gamepadInfo.id.slice(0, 48)}</span>
+                      <span className="text-emerald-400/70 block">
+                        {padFamilyName(detectPadFamily(gamepadInfo.id))} — the button names below follow it
+                      </span>
                       {gamepadInfo.pressed.length > 0 && (
                         <span className="text-cyan-300 block">buttons pressed: {gamepadInfo.pressed.join(', ')}</span>
                       )}
@@ -2256,7 +2267,10 @@ export default function App() {
                     >
                       {listeningGamepadKey === action
                         ? 'Press button...'
-                        : buttonLabel(Number(btnIndex), gamepadInfo.mapping)}
+                        : buttonLabel(
+                            Number(btnIndex),
+                            gamepadInfo.id ? { id: gamepadInfo.id, mapping: gamepadInfo.mapping } : null,
+                          )}
                     </button>
                   </div>
                 ))}

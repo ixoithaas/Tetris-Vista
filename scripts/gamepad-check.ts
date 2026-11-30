@@ -6,7 +6,7 @@
  * null whenever the pad is not in slot 0 — input and rebinding both went dead
  * with no error anywhere.
  */
-import { buttonLabel, getPrimaryGamepad, pressedButtons, probeGamepad } from '../src/gamepad';
+import { buttonLabel, detectPadFamily, getPrimaryGamepad, pressedButtons, probeGamepad } from '../src/gamepad';
 
 let fails = 0;
 const check = (name: string, ok: boolean, extra = '') => {
@@ -68,10 +68,35 @@ withGamepads([null, pad('DualSense', true), null, null]);
 }
 
 console.log('\n== button labels ==');
-check('standard mapping gets names', buttonLabel(1, 'standard') === 'B (1)', buttonLabel(1, 'standard'));
-check('d-pad gets names', buttonLabel(12, 'standard') === 'D-pad up (12)');
-check('a non-standard pad falls back to the number', buttonLabel(1, '') === 'Button 1');
-check('an out-of-range index falls back too', buttonLabel(20, 'standard') === 'Button 20');
+
+const XBOX_ID = 'Xbox 360 Controller (XINPUT STANDARD GAMEPAD)';
+const DS4_ID = 'Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 09cc)';
+const DUALSENSE_ID = 'DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)';
+const SWITCH_ID = 'Pro Controller (STANDARD GAMEPAD Vendor: 057e Product: 2009)';
+const GENERIC_ID = 'USB Gamepad';
+
+const padOf = (id: string, mapping: string | null = 'standard'): { id: string; mapping: string | null } => ({ id, mapping });
+
+check('Xbox face buttons', buttonLabel(1, padOf(XBOX_ID)) === 'B (1)', buttonLabel(1, padOf(XBOX_ID)));
+check('Xbox shoulders and D-pad',
+  buttonLabel(4, padOf(XBOX_ID)) === 'LB (4)' && buttonLabel(12, padOf(XBOX_ID)) === 'D-pad up (12)');
+
+check('PlayStation face buttons use the shapes',
+  ['Cross (0)', 'Circle (1)', 'Square (2)', 'Triangle (3)'].every((want, i) => buttonLabel(i, padOf(DS4_ID)) === want),
+  buttonLabel(1, padOf(DS4_ID)));
+check('DualSense is detected as PlayStation too', detectPadFamily(DUALSENSE_ID) === 'playstation');
+check('PlayStation shoulders', buttonLabel(4, padOf(DS4_ID)) === 'L1 (4)' && buttonLabel(7, padOf(DS4_ID)) === 'R2 (7)');
+
+check('Nintendo face buttons are swapped, not renamed',
+  ['B (0)', 'A (1)', 'Y (2)', 'X (3)'].every((want, i) => buttonLabel(i, padOf(SWITCH_ID)) === want),
+  buttonLabel(1, padOf(SWITCH_ID)));
+check('Nintendo triggers and system buttons',
+  buttonLabel(6, padOf(SWITCH_ID)) === 'ZL (6)' && buttonLabel(9, padOf(SWITCH_ID)) === 'Plus (9)');
+
+check('an unknown pad keeps the Xbox names (standard positions)', buttonLabel(1, padOf(GENERIC_ID)) === 'B (1)');
+check('a non-standard pad falls back to numbers', buttonLabel(1, padOf(XBOX_ID, '')) === 'Button 1');
+check('no pad falls back to numbers', buttonLabel(0, null) === 'Button 0');
+check('an out-of-range index falls back too', buttonLabel(20, padOf(XBOX_ID)) === 'Button 20');
 
 console.log('\n== pressed buttons ==');
 withGamepads([pad('Xbox', true, [0, 4])]);
