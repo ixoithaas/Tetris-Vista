@@ -54,7 +54,17 @@ const DEFAULT_KEYBINDINGS = {
   rotate: 'ArrowUp',
   rotateAntiClockwise: 'z',
   rotate180: 'a',
-  hold: 'c'
+  hold: 'c',
+  pause: 'Escape',
+  restart: 'r'
+};
+
+/** Pretty label for a key value captured from KeyboardEvent.key. */
+const keyLabel = (key: string): string => {
+  if (key === ' ') return 'Space';
+  if (key === 'Escape') return 'Esc';
+  if (key.startsWith('Arrow')) return key.slice(5);
+  return key.length === 1 ? key.toUpperCase() : key;
 };
 
 /**
@@ -75,7 +85,9 @@ const DEFAULT_GAMEPAD_BINDINGS = {
   rotate: 1,    // B / Circle
   rotateAntiClockwise: 0, // A / Cross
   rotate180: 2, // X / Square
-  hold: 5       // RB / R1
+  hold: 5,      // RB / R1
+  pause: 9,     // Start / Options / Plus
+  restart: 8    // Back / Create / Minus
 };
 
 const DEFAULT_HANDLING = {
@@ -310,6 +322,7 @@ export default function App() {
   const [p1Garbage, setP1Garbage] = useState(0);
   const [gameOver, setGameOver] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [paused, setPaused] = useState(false);
   
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'keyboard' | 'gamepad' | 'handling'>('keyboard');
@@ -441,10 +454,30 @@ export default function App() {
   const lowestYRef = useRef(0);
 
   const isPlayingRef = useRef(isPlaying);
+  const pausedRef = useRef(false);
+  /** startGame lives further down the component; the pad poller needs it here. */
+  const startGameRef = useRef<() => void>(() => {});
   const gameOverRef = useRef(gameOver);
 
   useEffect(() => { isPlayingRef.current = isPlaying; }, [isPlaying]);
   useEffect(() => { gameOverRef.current = gameOver; }, [gameOver]);
+
+  /**
+   * Pause stops the simulation but leaves the animation loop running, so the
+   * controller can still unpause. Held movement keys are dropped on the way in
+   * so nothing fires the moment play resumes.
+   */
+  const togglePause = useCallback(() => {
+    if (!isPlayingRef.current || gameOverRef.current) return;
+    const next = !pausedRef.current;
+    pausedRef.current = next;
+    setPaused(next);
+    keysRef.current = { left: false, right: false, down: false };
+    activeDirRef.current = 0;
+    dasTimerRef.current = 0;
+    arrTimerRef.current = 0;
+    if (!next) lastTimeRef.current = performance.now();
+  }, []);
 
   const collide = useCallback((board: number[][], piece: {matrix: number[][], x: number, y: number}) => {
     const m = piece.matrix;
@@ -1324,7 +1357,7 @@ export default function App() {
     const gp = getPrimaryGamepad();
     if (!gp) return;
 
-    const state = {
+    const state: { [key: string]: boolean } = {
       left: gp.buttons[gamepadBindings.moveLeft]?.pressed || gp.axes[0] < -0.5,
       right: gp.buttons[gamepadBindings.moveRight]?.pressed || gp.axes[0] > 0.5,
       down: gp.buttons[gamepadBindings.softDrop]?.pressed || gp.axes[1] > 0.5,
@@ -1336,6 +1369,20 @@ export default function App() {
     };
 
     const last = lastGamepadStateRef.current;
+
+    // Pause and restart are read before anything else so they keep working
+    // while the simulation is stopped.
+    state.pause = gp.buttons[gamepadBindings.pause]?.pressed ?? false;
+    state.restart = gp.buttons[gamepadBindings.restart]?.pressed ?? false;
+    if (state.pause && !last.pause) togglePause();
+    if (state.restart && !last.restart) startGameRef.current();
+
+    const runOver = gameOverRef.current
+      && (gameModeRef.current === 'solo' || aiGameOverRef.current);
+    if (pausedRef.current || runOver) {
+      lastGamepadStateRef.current = state;
+      return;
+    }
 
     if (state.left && !last.left) {
       keysRef.current.left = true;
@@ -1388,14 +1435,27 @@ export default function App() {
     if (state.hold && !last.hold) playerHold();
 
     lastGamepadStateRef.current = state;
-  }, [playerMove, playerDrop, playerHardDrop, playerRotate, playerHold, playerSoftDropToBottom, gamepadBindings, showSettings, handling.sdf]);
+  }, [playerMove, playerDrop, playerHardDrop, playerRotate, playerHold, playerSoftDropToBottom, gamepadBindings, showSettings, handling.sdf, togglePause]);
 
   const update = useCallback((time = 0) => {
     const solo = gameModeRef.current === 'solo';
-    if (!isPlayingRef.current || (gameOverRef.current && (solo || aiGameOverRef.current))) return;
-    
-    const deltaTime = time - lastTimeRef.current;
+    const runOver = gameOverRef.current && (solo || aiGameOverRef.current);
+
+    // Clamp the step: requestAnimationFrame stops while a tab is hidden, and the
+    // first timestamp after coming back is far in the future. Without this the
+    // board would take a second's worth of gravity (or more) in one frame.
+    const deltaTime = Math.min(time - lastTimeRef.current, 100);
     lastTimeRef.current = time;
+
+    if (!isPlayingRef.current) return;
+
+    if (runOver || pausedRef.current) {
+      // Nothing is simulating, but the loop keeps running so a controller can
+      // unpause or restart the run.
+      pollGamepad();
+      requestRef.current = requestAnimationFrame(update);
+      return;
+    }
     
     // Process clearing lines animations
     if (p1ClearingLinesRef.current.length > 0) {
@@ -1547,6 +1607,9 @@ export default function App() {
   };
 
   const startGame = () => {
+    pausedRef.current = false;
+    setPaused(false);
+
     pieceSequenceRef.current = [];
     p1PieceIndexRef.current = 0;
     aiPieceIndexRef.current = 0;
@@ -1616,6 +1679,8 @@ export default function App() {
     isPlayingRef.current = true;
   };
 
+  useEffect(() => { startGameRef.current = startGame; });
+
   const exportSettings = () => {
     const settings = {
       keybindings,
@@ -1639,9 +1704,11 @@ export default function App() {
     reader.onload = (event) => {
       try {
         const json = JSON.parse(event.target?.result as string);
-        if (json.keybindings) setKeybindings(json.keybindings);
-        if (json.gamepadBindings) setGamepadBindings(json.gamepadBindings);
-        if (json.handling) setHandling(json.handling);
+        // Spread over the defaults so a file exported before a new action
+        // existed still leaves that action bound.
+        if (json.keybindings) setKeybindings({ ...DEFAULT_KEYBINDINGS, ...json.keybindings });
+        if (json.gamepadBindings) setGamepadBindings({ ...DEFAULT_GAMEPAD_BINDINGS, ...json.gamepadBindings });
+        if (json.handling) setHandling({ ...DEFAULT_HANDLING, ...json.handling });
       } catch (err) {
         console.error("Failed to parse settings file", err);
         alert("Invalid settings file.");
@@ -1659,7 +1726,7 @@ export default function App() {
   }, [draw]);
 
   useEffect(() => {
-    if (isPlaying && !gameOver) {
+    if (isPlaying) {
       lastTimeRef.current = performance.now();
       requestRef.current = requestAnimationFrame(update);
     }
@@ -1671,11 +1738,29 @@ export default function App() {
   // Keyboard controls
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (!isPlayingRef.current || gameOverRef.current || showSettings || listeningKey) return;
-      if (isAiEnabledRef.current) return;
       if (e.repeat) return;
-      
+      if (showSettings || listeningKey) return;
+
       const key = e.key;
+
+      // Pause works whenever a run is live; restart also works on the game-over
+      // screen, which is where a keyboard player most wants it.
+      if (isPlayingRef.current) {
+        if (key === keybindings.pause && !gameOverRef.current) {
+          e.preventDefault();
+          togglePause();
+          return;
+        }
+        if (key === keybindings.restart) {
+          e.preventDefault();
+          startGame();
+          return;
+        }
+      }
+
+      if (!isPlayingRef.current || gameOverRef.current || pausedRef.current) return;
+      if (isAiEnabledRef.current) return;
+
       let handled = false;
 
       if (key === keybindings.moveLeft) {
@@ -1755,7 +1840,7 @@ export default function App() {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [keybindings, playerMove, playerDrop, playerHardDrop, playerRotate, playerHold, playerSoftDropToBottom, draw, showSettings, listeningKey, handling.sdf]);
+  }, [keybindings, playerMove, playerDrop, playerHardDrop, playerRotate, playerHold, playerSoftDropToBottom, draw, showSettings, listeningKey, handling.sdf, togglePause, startGame]);
 
   // Keybinding listener
   useEffect(() => {
@@ -1807,7 +1892,7 @@ export default function App() {
   }, [showSettings, settingsTab, listeningGamepadKey]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!isPlayingRef.current || gameOverRef.current || !pieceRef.current) return;
+    if (!isPlayingRef.current || gameOverRef.current || pausedRef.current || !pieceRef.current) return;
     if (isAiEnabledRef.current) return;
     
     if (e.button === 2) {
@@ -1963,6 +2048,30 @@ export default function App() {
               onMouseLeave={handleMouseUp}
               onContextMenu={e => e.preventDefault()}
             />
+            {paused && !gameOver && (
+              <div className="absolute inset-0 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl gap-3">
+                <h2 className="text-4xl font-black text-cyan-300 tracking-widest uppercase">Paused</h2>
+                <p className="text-slate-400 text-sm">
+                  Press <kbd className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-slate-200">{keyLabel(keybindings.pause)}</kbd> to resume
+                  {' · '}
+                  <kbd className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-slate-200">{keyLabel(keybindings.restart)}</kbd> to restart
+                </p>
+                <div className="flex gap-3 mt-2">
+                  <button
+                    onClick={togglePause}
+                    className="px-5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold transition-colors"
+                  >
+                    Resume
+                  </button>
+                  <button
+                    onClick={startGame}
+                    className="px-5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition-colors"
+                  >
+                    Restart
+                  </button>
+                </div>
+              </div>
+            )}
             {gameOver && (
               <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl">
                 <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
@@ -2148,7 +2257,7 @@ export default function App() {
 
       {showSettings && (
         <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center z-50 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 p-8 rounded-2xl border border-slate-800 shadow-2xl w-full max-w-md">
+          <div className="bg-slate-900 p-8 rounded-2xl border border-slate-800 shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto">
             <div className="flex justify-between items-center mb-6">
               <h2 className="text-2xl font-bold text-white">Controls</h2>
               <div className="flex items-center gap-2">
@@ -2216,7 +2325,7 @@ export default function App() {
                           : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
                       }`}
                     >
-                      {listeningKey === action ? 'Press key...' : (String(key) === ' ' ? 'Space' : String(key).replace('Arrow', ''))}
+                      {listeningKey === action ? 'Press key...' : keyLabel(String(key))}
                     </button>
                   </div>
                 ))}
