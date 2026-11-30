@@ -46,6 +46,25 @@ export function getPrimaryGamepad(): Gamepad | null {
   return probe.status === 'ok' ? probe.pad : null;
 }
 
+/**
+ * Names for the W3C standard gamepad layout, which every Xbox/DualShock pad
+ * reports when `gamepad.mapping === 'standard'`. "Button 1" means nothing to a
+ * player; "B (1)" does.
+ */
+const STANDARD_BUTTONS = [
+  'A', 'B', 'X', 'Y', 'LB', 'RB', 'LT', 'RT',
+  'Back', 'Start', 'LS', 'RS',
+  'D-pad up', 'D-pad down', 'D-pad left', 'D-pad right', 'Guide',
+];
+
+/** Human label for a button index, falling back to the raw number. */
+export function buttonLabel(index: number, mapping?: string | null): string {
+  if (mapping === 'standard' && STANDARD_BUTTONS[index]) {
+    return `${STANDARD_BUTTONS[index]} (${index})`;
+  }
+  return `Button ${index}`;
+}
+
 /** Indices of every button currently held down. */
 export function pressedButtons(gp: Gamepad | null): number[] {
   if (!gp) return [];
