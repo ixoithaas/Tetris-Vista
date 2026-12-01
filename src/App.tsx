@@ -1,4 +1,4 @@
-import React, { memo, useEffect, useRef, useState, useCallback } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Play, RotateCcw, Settings, X, Download, Upload } from 'lucide-react';
 import { calculateGarbage } from './attackTable';
 import {
@@ -196,30 +196,26 @@ function createEmptyBoard() {
 /**
  * A piece drawn small, for the Hold and Next boxes.
  *
- * Every preview occupies the same 4x2 cell slot (80x40 px) and the trimmed
- * shape is centred inside it, so a queue of I, O, T, S never moves anything:
- * the slot size is constant, the cells land on whole pixels (the offsets are
- * always 10 px), and swapping a piece changes only the blocks, never the
- * layout. Rendering the trimmed shape directly instead made the box grow and
- * shrink by a row and re-centre by half a cell on every spawn, which at speed
- * reads as the queue flickering and the whole sidebar jumping.
+ * Drawn on a `<canvas>` rather than as a grid of divs. The div version was
+ * correct markup but repainted a dozen small bordered boxes with overlays
+ * inside a 128 px panel every time the queue moved; at speed the browser's
+ * compositor kept stale tiles around, which showed up as cells of different
+ * pieces bleeding into each other. A canvas is one element: it is cleared and
+ * redrawn in a single paint, so a slot can only ever show one piece.
+ *
+ * Every preview occupies the same 4x2 cell slot (80x40 px) with the trimmed
+ * shape centred inside it, so the queue never changes size and nothing around
+ * it moves.
  */
 const MINI_CELL = 20;
-const MINI_SLOT_COLS = 4;
-const MINI_SLOT_ROWS = 2;
+const MINI_COLS = 4;
+const MINI_ROWS = 2;
+const MINI_W = MINI_COLS * MINI_CELL;
+const MINI_H = MINI_ROWS * MINI_CELL;
 
-const MiniPiece = memo(function MiniPiece({ typeId, disabled = false }: { typeId: number, disabled?: boolean }) {
-  const slot = {
-    width: MINI_SLOT_COLS * MINI_CELL,
-    height: MINI_SLOT_ROWS * MINI_CELL,
-  };
-
-  if (!typeId) return <div style={slot} />;
-
+/** Shape with its empty rows/columns trimmed away, so it can be centred. */
+function trimmedShape(typeId: number): { cells: number[][], w: number, h: number } {
   const matrix = SHAPES[typeId];
-  const color = COLORS[typeId];
-
-  // Trim empty rows and columns so the piece sits tight inside the slot
   let minX = matrix[0].length;
   let maxX = 0;
   let minY = matrix.length;
@@ -236,46 +232,68 @@ const MiniPiece = memo(function MiniPiece({ typeId, disabled = false }: { typeId
     });
   });
 
-  const trimmedMatrix = [];
+  const cells: number[][] = [];
   for (let y = minY; y <= maxY; y++) {
-    const row = [];
-    for (let x = minX; x <= maxX; x++) {
-      row.push(matrix[y][x]);
-    }
-    trimmedMatrix.push(row);
+    const row: number[] = [];
+    for (let x = minX; x <= maxX; x++) row.push(matrix[y][x]);
+    cells.push(row);
   }
+  return { cells, w: maxX - minX + 1, h: maxY - minY + 1 };
+}
+
+const MiniPiece = memo(function MiniPiece({ typeId, disabled = false }: { typeId: number, disabled?: boolean }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  // Layout effect so the piece is on screen in the same frame the slot changes;
+  // a passive effect leaves one blank frame, which is visible at speed.
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    // Back the canvas at the display resolution so the blocks stay crisp.
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    if (canvas.width !== MINI_W * dpr || canvas.height !== MINI_H * dpr) {
+      canvas.width = MINI_W * dpr;
+      canvas.height = MINI_H * dpr;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, MINI_W, MINI_H);
+    if (!typeId) return;
+
+    const { cells, w, h } = trimmedShape(typeId);
+    const color = COLORS[typeId];
+    const ox = Math.round((MINI_W - w * MINI_CELL) / 2);
+    const oy = Math.round((MINI_H - h * MINI_CELL) / 2);
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (!cells[y][x]) continue;
+        const px = ox + x * MINI_CELL;
+        const py = oy + y * MINI_CELL;
+
+        ctx.fillStyle = color;
+        ctx.fillRect(px, py, MINI_CELL, MINI_CELL);
+
+        // Same gloss the board blocks have: a light top edge and left edge.
+        ctx.fillStyle = 'rgba(255,255,255,0.20)';
+        ctx.fillRect(px, py, MINI_CELL, MINI_CELL / 4);
+        ctx.fillRect(px, py, MINI_CELL / 4, MINI_CELL);
+
+        ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px + 0.5, py + 0.5, MINI_CELL - 1, MINI_CELL - 1);
+      }
+    }
+  }, [typeId]);
 
   return (
-    <div
-      className={`flex items-center justify-center ${disabled ? 'opacity-50 grayscale' : ''}`}
-      style={slot}
-    >
-      <div className="flex flex-col">
-        {trimmedMatrix.map((row, y) => (
-          <div key={y} className="flex">
-            {row.map((val, x) => (
-              <div
-                key={x}
-                className="relative"
-                style={{
-                  width: MINI_CELL,
-                  height: MINI_CELL,
-                  backgroundColor: val ? color : 'transparent',
-                  border: val ? '1px solid rgba(0,0,0,0.5)' : 'none',
-                }}
-              >
-                {val ? (
-                  <>
-                    <div className="absolute top-0 left-0 right-0 h-1/4 bg-white/20" />
-                    <div className="absolute top-0 left-0 bottom-0 w-1/4 bg-white/20" />
-                  </>
-                ) : null}
-              </div>
-            ))}
-          </div>
-        ))}
-      </div>
-    </div>
+    <canvas
+      ref={canvasRef}
+      style={{ width: MINI_W, height: MINI_H, display: 'block' }}
+      className={disabled ? 'opacity-50 grayscale' : ''}
+    />
   );
 });
 
@@ -2114,7 +2132,10 @@ export default function App() {
           </div>
 
           <div className="flex flex-col gap-4">
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
+            <div
+              className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center overflow-hidden isolate"
+              style={{ transform: 'translateZ(0)' }}
+            >
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
               <div className="flex flex-col gap-4">
                 {nextPieces.slice(0, 3).map((typeId, i) => (
@@ -2236,7 +2257,10 @@ export default function App() {
                   {aiHold ? <MiniPiece typeId={aiHold} disabled={!aiCanHoldRef.current} /> : <span className="text-slate-600 text-sm">Empty</span>}
                 </div>
               </div>
-              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
+              <div
+                className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center overflow-hidden isolate"
+                style={{ transform: 'translateZ(0)' }}
+              >
                 <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
                 <div className="flex flex-col gap-4">
                   {aiNextPieces.slice(0, 3).map((typeId, i) => (
