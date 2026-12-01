@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { memo, useEffect, useRef, useState, useCallback } from 'react';
 import { Play, RotateCcw, Settings, X, Download, Upload } from 'lucide-react';
 import { calculateGarbage } from './attackTable';
 import {
@@ -193,17 +193,38 @@ function createEmptyBoard() {
   return Array.from({ length: ROWS }, () => Array(COLS).fill(0));
 }
 
-function MiniPiece({ typeId, disabled = false }: { typeId: number, disabled?: boolean }) {
-  if (!typeId) return null;
+/**
+ * A piece drawn small, for the Hold and Next boxes.
+ *
+ * Every preview occupies the same 4x2 cell slot (80x40 px) and the trimmed
+ * shape is centred inside it, so a queue of I, O, T, S never moves anything:
+ * the slot size is constant, the cells land on whole pixels (the offsets are
+ * always 10 px), and swapping a piece changes only the blocks, never the
+ * layout. Rendering the trimmed shape directly instead made the box grow and
+ * shrink by a row and re-centre by half a cell on every spawn, which at speed
+ * reads as the queue flickering and the whole sidebar jumping.
+ */
+const MINI_CELL = 20;
+const MINI_SLOT_COLS = 4;
+const MINI_SLOT_ROWS = 2;
+
+const MiniPiece = memo(function MiniPiece({ typeId, disabled = false }: { typeId: number, disabled?: boolean }) {
+  const slot = {
+    width: MINI_SLOT_COLS * MINI_CELL,
+    height: MINI_SLOT_ROWS * MINI_CELL,
+  };
+
+  if (!typeId) return <div style={slot} />;
+
   const matrix = SHAPES[typeId];
   const color = COLORS[typeId];
-  
-  // Trim empty rows and columns for better centering
+
+  // Trim empty rows and columns so the piece sits tight inside the slot
   let minX = matrix[0].length;
   let maxX = 0;
   let minY = matrix.length;
   let maxY = 0;
-  
+
   matrix.forEach((row, y) => {
     row.forEach((val, x) => {
       if (val) {
@@ -225,31 +246,38 @@ function MiniPiece({ typeId, disabled = false }: { typeId: number, disabled?: bo
   }
 
   return (
-    <div className={`flex flex-col ${disabled ? 'opacity-50 grayscale' : ''}`}>
-      {trimmedMatrix.map((row, y) => (
-        <div key={y} className="flex">
-          {row.map((val, x) => (
-            <div 
-              key={x} 
-              className="w-5 h-5 relative"
-              style={{
-                backgroundColor: val ? color : 'transparent',
-                border: val ? '1px solid rgba(0,0,0,0.5)' : 'none',
-              }}
-            >
-              {val ? (
-                <>
-                  <div className="absolute top-0 left-0 right-0 h-1/4 bg-white/20" />
-                  <div className="absolute top-0 left-0 bottom-0 w-1/4 bg-white/20" />
-                </>
-              ) : null}
-            </div>
-          ))}
-        </div>
-      ))}
+    <div
+      className={`flex items-center justify-center ${disabled ? 'opacity-50 grayscale' : ''}`}
+      style={slot}
+    >
+      <div className="flex flex-col">
+        {trimmedMatrix.map((row, y) => (
+          <div key={y} className="flex">
+            {row.map((val, x) => (
+              <div
+                key={x}
+                className="relative"
+                style={{
+                  width: MINI_CELL,
+                  height: MINI_CELL,
+                  backgroundColor: val ? color : 'transparent',
+                  border: val ? '1px solid rgba(0,0,0,0.5)' : 'none',
+                }}
+              >
+                {val ? (
+                  <>
+                    <div className="absolute top-0 left-0 right-0 h-1/4 bg-white/20" />
+                    <div className="absolute top-0 left-0 bottom-0 w-1/4 bg-white/20" />
+                  </>
+                ) : null}
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
     </div>
   );
-}
+});
 
 const checkPerfectClear = (board: number[][]) => {
   for (let y = 0; y < ROWS; y++) {
@@ -2086,11 +2114,9 @@ export default function App() {
           <div className="flex flex-col gap-4">
             <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
-              <div className="flex flex-col gap-6">
+              <div className="flex flex-col gap-4">
                 {nextPieces.slice(0, 3).map((typeId, i) => (
-                  <div key={i} className="flex justify-center">
-                    <MiniPiece typeId={typeId} />
-                  </div>
+                  <MiniPiece key={i} typeId={typeId} />
                 ))}
               </div>
             </div>
@@ -2210,11 +2236,9 @@ export default function App() {
               </div>
               <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
                 <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
-                <div className="flex flex-col gap-6">
+                <div className="flex flex-col gap-4">
                   {aiNextPieces.slice(0, 3).map((typeId, i) => (
-                    <div key={i} className="flex justify-center">
-                      <MiniPiece typeId={typeId} />
-                    </div>
+                    <MiniPiece key={i} typeId={typeId} />
                   ))}
                 </div>
               </div>
