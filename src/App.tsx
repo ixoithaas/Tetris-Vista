@@ -356,10 +356,12 @@ export default function App() {
   const [settingsTab, setSettingsTab] = useState<'keyboard' | 'gamepad' | 'handling'>('keyboard');
   
   /**
-   * `versus` is the two-board battle; `solo` is one board with no opponent, no
-   * garbage and nothing to do but stack (a marathon run).
+   * `versus` is the two-board battle; `solo` (shown as "Single Player") is one
+   * board with no opponent, no garbage and nothing to do but stack — a marathon
+   * run. Single Player is the default: it is the mode the site opens in, and the
+   * first option in the switcher.
    */
-  const [gameMode, setGameMode] = useState<'versus' | 'solo'>('versus');
+  const [gameMode, setGameMode] = useState<'versus' | 'solo'>('solo');
   const gameModeRef = useRef(gameMode);
   useEffect(() => { gameModeRef.current = gameMode; }, [gameMode]);
   const [lines, setLines] = useState(0);
@@ -2009,12 +2011,12 @@ export default function App() {
       <div className="mb-6 flex flex-col items-center">
         <h1 className="text-5xl font-bold tracking-tight text-white mb-3">Tetris Battle</h1>
         <p className="text-slate-400 text-lg mb-4">
-          {gameMode === 'solo' ? 'Solo marathon — nothing but you and the stack.' : 'Play against the AI!'}
+          {gameMode === 'solo' ? 'Single player marathon — nothing but you and the stack.' : 'Play against the AI!'}
         </p>
         <div className="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1">
           {([
+            { mode: 'solo' as const, label: 'Single Player' },
             { mode: 'versus' as const, label: 'Versus AI' },
-            { mode: 'solo' as const, label: 'Solo' },
           ]).map(({ mode, label }) => (
             <button
               key={mode}
