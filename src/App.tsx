@@ -1,6 +1,30 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { Play, RotateCcw, Settings, X, Download, Upload } from 'lucide-react';
+import { Play, RotateCcw, Settings, X, Download, Upload, Sparkles } from 'lucide-react';
+import { motion, AnimatePresence } from 'motion/react';
 import { calculateGarbage } from './attackTable';
+import {
+  AnimationKey,
+  AnimationSettings,
+  CalloutItem,
+  DEFAULT_ANIMATION_SETTINGS,
+  applyBoardImpulse,
+  createArenaVfxState,
+  createBoardVfxState,
+  emitConfettiVfx,
+  emitGarbageBeamVfx,
+  emitHardDropVfx,
+  emitLineClearVfx,
+  emitLockFlashVfx,
+  emitRotationGhostVfx,
+  hasActiveArenaVfx,
+  hasActiveBoardVfx,
+  renderBoardVfxOverlay,
+  renderBoardVfxUnderlay,
+  renderLockDelayPulse,
+  updateAndRenderArenaBeams,
+  updateBoardVfx,
+} from './animations';
+import { AnimationStudio } from './AnimationStudio';
 
 const COLS = 10;
 const ROWS = 20;
@@ -380,8 +404,22 @@ const getSpinType = (
   return null;
 };
 
+const getBoardMaxHeight = (board: number[][]): number => {
+  for (let y = 0; y < ROWS; y++) {
+    for (let x = 0; x < COLS; x++) {
+      if (board[y][x] !== 0) return ROWS - y;
+    }
+  }
+  return 0;
+};
+
 export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const arenaCanvasRef = useRef<HTMLCanvasElement>(null);
+  const p1BoardBoxRef = useRef<HTMLDivElement>(null);
+  const aiBoardBoxRef = useRef<HTMLDivElement>(null);
+  const p1GarbageBarRef = useRef<HTMLDivElement>(null);
+  const aiGarbageBarRef = useRef<HTMLDivElement>(null);
   
   const [score, setScore] = useState(0);
   const [p1Garbage, setP1Garbage] = useState(0);
@@ -390,6 +428,57 @@ export default function App() {
   
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'keyboard' | 'gamepad' | 'handling'>('keyboard');
+  const [showAnimations, setShowAnimations] = useState(false);
+  
+  const [animationSettings, setAnimationSettings] = useState<AnimationSettings>(() => {
+    try {
+      const saved = localStorage.getItem('tetris-vista-animations');
+      if (saved) {
+        return { ...DEFAULT_ANIMATION_SETTINGS, ...JSON.parse(saved) };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_ANIMATION_SETTINGS;
+  });
+  const animSettingsRef = useRef<AnimationSettings>(animationSettings);
+  useEffect(() => {
+    animSettingsRef.current = animationSettings;
+    try {
+      localStorage.setItem('tetris-vista-animations', JSON.stringify(animationSettings));
+    } catch {
+      // ignore storage errors
+    }
+  }, [animationSettings]);
+
+  const p1VfxRef = useRef(createBoardVfxState());
+  const aiVfxRef = useRef(createBoardVfxState());
+  const arenaVfxRef = useRef(createArenaVfxState());
+  const vfxIdleRequestRef = useRef<number | null>(null);
+  const vfxIdleLastTimeRef = useRef(0);
+
+  const [p1Callouts, setP1Callouts] = useState<CalloutItem[]>([]);
+  const [aiCallouts, setAiCallouts] = useState<CalloutItem[]>([]);
+  const calloutIdRef = useRef(1);
+  const demoCalloutStepRef = useRef(0);
+  const demoGlowToggleRef = useRef(false);
+
+  const [p1Danger, setP1Danger] = useState(false);
+  const [p1Fever, setP1Fever] = useState(false);
+  const [aiDanger, setAiDanger] = useState(false);
+  const [aiFever, setAiFever] = useState(false);
+  const [p1DemoGlow, setP1DemoGlow] = useState<'none' | 'danger' | 'fever'>('none');
+
+  const [p1Ambient, setP1Ambient] = useState<{ color: string; pulseKey: number }>({ color: '#06b6d4', pulseKey: 0 });
+  const [aiAmbient, setAiAmbient] = useState<{ color: string; pulseKey: number }>({ color: '#a855f7', pulseKey: 0 });
+  const [p1GarbageSurgeKey, setP1GarbageSurgeKey] = useState(0);
+  const [aiGarbageSurgeKey, setAiGarbageSurgeKey] = useState(0);
+  const [holdAnimKey, setHoldAnimKey] = useState(0);
+  const [nextAnimKey, setNextAnimKey] = useState(0);
+  const [aiNextAnimKey, setAiNextAnimKey] = useState(0);
+  const [demoHoldPiece, setDemoHoldPiece] = useState<number | null>(null);
+  const [demoNextPieces, setDemoNextPieces] = useState<number[]>([6, 1, 3]);
+  const [scoreDemoPulseKey, setScoreDemoPulseKey] = useState(0);
   
   const [isAiEnabled, setIsAiEnabled] = useState(false);
   const isAiEnabledRef = useRef(isAiEnabled);
@@ -796,7 +885,68 @@ export default function App() {
     });
   }, []);
 
+  const pushCallout = useCallback((
+    target: 'p1' | 'ai',
+    title: string,
+    color: string,
+    accentColor: string,
+    subtitle?: string,
+    badge?: string
+  ) => {
+    if (!animSettingsRef.current.actionCallouts) return;
+    const id = calloutIdRef.current++;
+    const item: CalloutItem = {
+      id,
+      title,
+      subtitle,
+      badge,
+      color,
+      accentColor,
+      createdAt: performance.now(),
+    };
+    const setter = target === 'p1' ? setP1Callouts : setAiCallouts;
+    setter((prev) => [...prev.slice(-2), item]);
+    setTimeout(() => {
+      setter((prev) => prev.filter((c) => c.id !== id));
+    }, 1350);
+  }, []);
+
+  const syncDangerFeverState = useCallback(() => {
+    const p1MaxH = getBoardMaxHeight(boardRef.current);
+    const aiMaxH = getBoardMaxHeight(aiBoardRef.current);
+    setP1Danger(p1MaxH >= 15 || p1GarbageQueueRef.current >= 6);
+    setP1Fever(p1B2bCounterRef.current >= 2 || p1ComboRef.current >= 2);
+    setAiDanger(aiMaxH >= 15 || aiGarbageQueueRef.current >= 6);
+    setAiFever(aiB2bCounterRef.current >= 2 || aiComboRef.current >= 2);
+  }, []);
+
   const draw = useCallback(() => {
+    const anim = animSettingsRef.current;
+
+    // Apply board bounce spring transforms
+    if (p1BoardBoxRef.current) {
+      if (anim.boardBounce) {
+        const { offsetX, offsetY } = p1VfxRef.current.spring;
+        p1BoardBoxRef.current.style.transform =
+          Math.abs(offsetX) > 0.05 || Math.abs(offsetY) > 0.05
+            ? `translate3d(${offsetX.toFixed(2)}px, ${offsetY.toFixed(2)}px, 0)`
+            : '';
+      } else {
+        p1BoardBoxRef.current.style.transform = '';
+      }
+    }
+    if (aiBoardBoxRef.current) {
+      if (anim.boardBounce) {
+        const { offsetX, offsetY } = aiVfxRef.current.spring;
+        aiBoardBoxRef.current.style.transform =
+          Math.abs(offsetX) > 0.05 || Math.abs(offsetY) > 0.05
+            ? `translate3d(${offsetX.toFixed(2)}px, ${offsetY.toFixed(2)}px, 0)`
+            : '';
+      } else {
+        aiBoardBoxRef.current.style.transform = '';
+      }
+    }
+
     // Draw Player 1
     const canvas = canvasRef.current;
     if (canvas) {
@@ -819,38 +969,42 @@ export default function App() {
           ctx.lineTo(canvas.width, i * BLOCK_SIZE);
           ctx.stroke();
         }
+
+        renderBoardVfxUnderlay(ctx, p1VfxRef.current, anim, BLOCK_SIZE);
         
         drawMatrix(boardRef.current, {x: 0, y: 0}, ctx);
         
-        // Draw clearing lines animation
-        p1ClearingLinesRef.current.forEach(line => {
-          const progress = line.timer / 150;
-          ctx.save();
-          ctx.globalAlpha = progress;
-          const scale = 1 + (1 - progress) * 0.2;
-          
-          line.blocks.forEach((value, x) => {
-            if (value !== 0) {
-              ctx.fillStyle = COLORS[value];
-              
-              // Scale from center of block
-              const cx = (x + 0.5) * BLOCK_SIZE;
-              const cy = (line.y + 0.5) * BLOCK_SIZE;
-              
-              ctx.translate(cx, cy);
-              ctx.scale(scale, scale);
-              ctx.fillRect(-BLOCK_SIZE/2, -BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
-              
-              ctx.strokeStyle = 'rgba(255,255,255,0.5)';
-              ctx.lineWidth = 2;
-              ctx.strokeRect(-BLOCK_SIZE/2, -BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
-              
-              ctx.scale(1/scale, 1/scale);
-              ctx.translate(-cx, -cy);
-            }
+        // Draw clearing lines animation (when shatter FX is enabled)
+        if (anim.lineClearShatter) {
+          p1ClearingLinesRef.current.forEach(line => {
+            const progress = line.timer / 150;
+            ctx.save();
+            ctx.globalAlpha = progress;
+            const scale = 1 + (1 - progress) * 0.2;
+            
+            line.blocks.forEach((value, x) => {
+              if (value !== 0) {
+                ctx.fillStyle = COLORS[value];
+                
+                // Scale from center of block
+                const cx = (x + 0.5) * BLOCK_SIZE;
+                const cy = (line.y + 0.5) * BLOCK_SIZE;
+                
+                ctx.translate(cx, cy);
+                ctx.scale(scale, scale);
+                ctx.fillRect(-BLOCK_SIZE/2, -BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
+                
+                ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(-BLOCK_SIZE/2, -BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
+                
+                ctx.scale(1/scale, 1/scale);
+                ctx.translate(-cx, -cy);
+              }
+            });
+            ctx.restore();
           });
-          ctx.restore();
-        });
+        }
         
         if (pieceRef.current) {
           // Draw AI target piece
@@ -873,7 +1027,22 @@ export default function App() {
 
           // Draw actual piece
           drawMatrix(pieceRef.current.matrix, pieceRef.current, ctx);
+
+          // Lock-delay danger pulse on active piece
+          if (anim.pieceLockJuice && lockTimerRef.current > 0) {
+            renderLockDelayPulse(
+              ctx,
+              pieceRef.current.matrix,
+              pieceRef.current.x,
+              pieceRef.current.y,
+              lockTimerRef.current / 500,
+              BLOCK_SIZE,
+              true
+            );
+          }
         }
+
+        renderBoardVfxOverlay(ctx, p1VfxRef.current, anim, BLOCK_SIZE, COLS);
       }
     }
 
@@ -899,38 +1068,42 @@ export default function App() {
           ctx.lineTo(aiCanvas.width, i * BLOCK_SIZE);
           ctx.stroke();
         }
+
+        renderBoardVfxUnderlay(ctx, aiVfxRef.current, anim, BLOCK_SIZE);
         
         drawMatrix(aiBoardRef.current, {x: 0, y: 0}, ctx);
         
         // Draw AI clearing lines animation
-        aiClearingLinesRef.current.forEach(line => {
-          const progress = line.timer / 150;
-          ctx.save();
-          ctx.globalAlpha = progress;
-          const scale = 1 + (1 - progress) * 0.2;
-          
-          line.blocks.forEach((value, x) => {
-            if (value !== 0) {
-              ctx.fillStyle = COLORS[value];
-              
-              // Scale from center of block
-              const cx = (x + 0.5) * BLOCK_SIZE;
-              const cy = (line.y + 0.5) * BLOCK_SIZE;
-              
-              ctx.translate(cx, cy);
-              ctx.scale(scale, scale);
-              ctx.fillRect(-BLOCK_SIZE/2, -BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
-              
-              ctx.strokeStyle = 'rgba(255,255,255,0.5)';
-              ctx.lineWidth = 2;
-              ctx.strokeRect(-BLOCK_SIZE/2, -BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
-              
-              ctx.scale(1/scale, 1/scale);
-              ctx.translate(-cx, -cy);
-            }
+        if (anim.lineClearShatter) {
+          aiClearingLinesRef.current.forEach(line => {
+            const progress = line.timer / 150;
+            ctx.save();
+            ctx.globalAlpha = progress;
+            const scale = 1 + (1 - progress) * 0.2;
+            
+            line.blocks.forEach((value, x) => {
+              if (value !== 0) {
+                ctx.fillStyle = COLORS[value];
+                
+                // Scale from center of block
+                const cx = (x + 0.5) * BLOCK_SIZE;
+                const cy = (line.y + 0.5) * BLOCK_SIZE;
+                
+                ctx.translate(cx, cy);
+                ctx.scale(scale, scale);
+                ctx.fillRect(-BLOCK_SIZE/2, -BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
+                
+                ctx.strokeStyle = 'rgba(255,255,255,0.75)';
+                ctx.lineWidth = 2;
+                ctx.strokeRect(-BLOCK_SIZE/2, -BLOCK_SIZE/2, BLOCK_SIZE, BLOCK_SIZE);
+                
+                ctx.scale(1/scale, 1/scale);
+                ctx.translate(-cx, -cy);
+              }
+            });
+            ctx.restore();
           });
-          ctx.restore();
-        });
+        }
         
         if (aiPieceRef.current) {
           if (aiTargetRef.current) {
@@ -951,9 +1124,79 @@ export default function App() {
 
           drawMatrix(aiPieceRef.current.matrix, aiPieceRef.current, ctx);
         }
+
+        renderBoardVfxOverlay(ctx, aiVfxRef.current, anim, BLOCK_SIZE, COLS);
       }
     }
   }, [drawMatrix, collide]);
+
+  const stepAndRenderVfx = useCallback((deltaTime: number) => {
+    updateBoardVfx(p1VfxRef.current, deltaTime);
+    updateBoardVfx(aiVfxRef.current, deltaTime);
+
+    const arenaCanvas = arenaCanvasRef.current;
+    if (arenaCanvas) {
+      const dpr = window.devicePixelRatio || 1;
+      const targetW = Math.floor(window.innerWidth * dpr);
+      const targetH = Math.floor(window.innerHeight * dpr);
+      if (arenaCanvas.width !== targetW || arenaCanvas.height !== targetH) {
+        arenaCanvas.width = targetW;
+        arenaCanvas.height = targetH;
+      }
+      const actx = arenaCanvas.getContext('2d');
+      if (actx) {
+        actx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        actx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+        if (animSettingsRef.current.garbageBeams) {
+          updateAndRenderArenaBeams(actx, arenaVfxRef.current, deltaTime, (targetPlayer) => {
+            if (targetPlayer === 'p1') {
+              setP1GarbageSurgeKey((k) => k + 1);
+              applyBoardImpulse(p1VfxRef.current, (Math.random() - 0.5) * 90, -110, animSettingsRef.current.boardBounce);
+            } else {
+              setAiGarbageSurgeKey((k) => k + 1);
+              applyBoardImpulse(aiVfxRef.current, (Math.random() - 0.5) * 90, -110, animSettingsRef.current.boardBounce);
+            }
+          });
+        } else {
+          arenaVfxRef.current.beams = [];
+          arenaVfxRef.current.particles = [];
+          arenaVfxRef.current.rings = [];
+        }
+      }
+    }
+  }, []);
+
+  const ensureVfxLoop = useCallback(() => {
+    if (vfxIdleRequestRef.current !== null) return;
+    vfxIdleLastTimeRef.current = performance.now();
+
+    const tick = (now: number) => {
+      // If active gameplay RAF loop is already running, let it drive VFX
+      if (isPlayingRef.current && !(gameOverRef.current && aiGameOverRef.current)) {
+        vfxIdleRequestRef.current = null;
+        return;
+      }
+
+      const dt = Math.max(0, Math.min(50, now - vfxIdleLastTimeRef.current));
+      vfxIdleLastTimeRef.current = now;
+      stepAndRenderVfx(dt);
+      draw();
+
+      const stillActive =
+        hasActiveBoardVfx(p1VfxRef.current) ||
+        hasActiveBoardVfx(aiVfxRef.current) ||
+        hasActiveArenaVfx(arenaVfxRef.current);
+
+      if (stillActive) {
+        vfxIdleRequestRef.current = requestAnimationFrame(tick);
+      } else {
+        vfxIdleRequestRef.current = null;
+        setP1DemoGlow('none');
+      }
+    };
+
+    vfxIdleRequestRef.current = requestAnimationFrame(tick);
+  }, [stepAndRenderVfx, draw]);
 
   const applyGarbage = (board: number[][], lines: number) => {
     const newBoard = board.map(row => [...row]);
@@ -966,6 +1209,112 @@ export default function App() {
     }
     return newBoard;
   };
+
+  const emitClearVisuals = useCallback((
+    player: 'p1' | 'ai',
+    clearedRows: { y: number; blocks: number[] }[],
+    tSpinType: 'normal' | 'mini' | null,
+    b2bCount: number,
+    combo: number,
+    isPerfectClear: boolean,
+    sentGarbage: number,
+    pieceTypeId: number
+  ) => {
+    const anim = animSettingsRef.current;
+    const vfx = player === 'p1' ? p1VfxRef.current : aiVfxRef.current;
+    const linesCleared = clearedRows.length;
+    const pieceColor = COLORS[pieceTypeId] || '#06b6d4';
+
+    if (linesCleared > 0) {
+      const isBigClear = linesCleared >= 4 || tSpinType !== null || isPerfectClear;
+      emitLineClearVfx(vfx, clearedRows, COLORS, BLOCK_SIZE, COLS, isBigClear, anim.lineClearShatter);
+
+      // Impact shake
+      const shakePower = isPerfectClear ? 220 : linesCleared >= 4 ? 170 : tSpinType ? 150 : 65 + linesCleared * 25;
+      applyBoardImpulse(
+        vfx,
+        (Math.random() - 0.5) * shakePower,
+        shakePower * 0.65,
+        anim.boardBounce
+      );
+
+      // Ambient spotlight pulse
+      if (anim.uiTransitions) {
+        if (player === 'p1') {
+          setP1Ambient((prev) => ({ color: pieceColor, pulseKey: prev.pulseKey + 1 }));
+        } else {
+          setAiAmbient((prev) => ({ color: pieceColor, pulseKey: prev.pulseKey + 1 }));
+        }
+      }
+
+      // Action Callout + Confetti
+      let title = '';
+      let calloutColor = '#38bdf8';
+      if (tSpinType === 'normal') {
+        title = linesCleared === 1 ? 'T-SPIN SINGLE' : linesCleared === 2 ? 'T-SPIN DOUBLE' : 'T-SPIN TRIPLE';
+        calloutColor = '#c084fc';
+      } else if (tSpinType === 'mini') {
+        title = linesCleared === 1 ? 'T-SPIN MINI' : 'T-SPIN MINI DOUBLE';
+        calloutColor = '#e879f9';
+      } else if (linesCleared === 4) {
+        title = 'QUAD';
+        calloutColor = '#22d3ee';
+      } else if (linesCleared === 3) {
+        title = 'TRIPLE';
+        calloutColor = '#fb923c';
+      } else if (linesCleared === 2) {
+        title = 'DOUBLE';
+        calloutColor = '#4ade80';
+      } else if (linesCleared === 1) {
+        title = 'SINGLE';
+        calloutColor = '#94a3b8';
+      }
+
+      const badges: string[] = [];
+      if (b2bCount > 1) badges.push(`B2B ×${b2bCount - 1}`);
+      if (combo > 0) badges.push(`${combo} COMBO`);
+      const subtitle = isPerfectClear ? 'PERFECT CLEAR!' : undefined;
+
+      if (linesCleared >= 2 || tSpinType !== null || isPerfectClear || combo > 0 || b2bCount > 1) {
+        pushCallout(
+          player,
+          title,
+          isPerfectClear ? '#fde047' : calloutColor,
+          pieceColor,
+          subtitle,
+          badges.join(' • ') || undefined
+        );
+      }
+
+      if (isBigClear || combo >= 3) {
+        emitConfettiVfx(vfx, BLOCK_SIZE, COLS, ROWS, anim.actionCallouts);
+      }
+
+      // Garbage Attack Beams across the VS arena
+      if (sentGarbage > 0 && anim.garbageBeams) {
+        const fromEl = player === 'p1' ? canvasRef.current : aiCanvasRef.current;
+        const toEl = player === 'p1' ? aiGarbageBarRef.current : p1GarbageBarRef.current;
+        if (fromEl && toEl) {
+          emitGarbageBeamVfx(
+            arenaVfxRef.current,
+            fromEl.getBoundingClientRect(),
+            toEl.getBoundingClientRect(),
+            sentGarbage,
+            player === 'p1' ? 'ai' : 'p1',
+            pieceColor,
+            true
+          );
+        }
+      }
+    } else if (tSpinType !== null) {
+      pushCallout(
+        player,
+        tSpinType === 'mini' ? 'T-SPIN MINI' : 'T-SPIN',
+        '#c084fc',
+        pieceColor
+      );
+    }
+  }, [pushCallout]);
 
   const sweep = useCallback(() => {
     let rowCount = 1;
@@ -990,19 +1339,25 @@ export default function App() {
       rowCount *= 2;
       linesCleared++;
     }
+
+    const tSpinType = pieceRef.current ? getSpinType(boardRef.current, pieceRef.current, p1LastMoveRef.current) : null;
+    const pieceTypeId = pieceRef.current?.typeId ?? 1;
     
     if (linesCleared > 0) {
-      p1ClearingLinesRef.current.push(...clearedY.map((y, i) => ({
-        y: y + linesCleared - 1 - i,
+      const originalRows = clearedY.map((y, i) => ({
+        y: Math.max(0, y - i),
         blocks: clearedBlocks[i],
+      }));
+
+      p1ClearingLinesRef.current.push(...originalRows.map((r) => ({
+        y: r.y,
+        blocks: r.blocks,
         timer: 150
       })));
       
       p1ComboRef.current++;
       
-      const tSpinType = pieceRef.current ? getSpinType(boardRef.current, pieceRef.current, p1LastMoveRef.current) : null;
       const isB2bClear = linesCleared === 4 || tSpinType !== null;
-      
       const isPerfectClear = checkPerfectClear(boardRef.current);
       
       const garbage = calculateGarbage(
@@ -1035,15 +1390,29 @@ export default function App() {
       }
       setAiGarbage(aiGarbageQueueRef.current);
       setP1Garbage(p1GarbageQueueRef.current);
+
+      emitClearVisuals(
+        'p1',
+        originalRows,
+        tSpinType,
+        p1B2bCounterRef.current,
+        p1ComboRef.current,
+        isPerfectClear,
+        remainingGarbage,
+        pieceTypeId
+      );
     } else {
       p1ComboRef.current = -1;
+      if (tSpinType !== null) {
+        emitClearVisuals('p1', [], tSpinType, p1B2bCounterRef.current, 0, false, 0, pieceTypeId);
+      }
     }
     
     if (newScore > 0) {
       setScore(prev => prev + newScore);
       playClearSound();
     }
-  }, []);
+  }, [emitClearVisuals]);
 
   const aiSweep = useCallback(() => {
     let rowCount = 1;
@@ -1068,19 +1437,25 @@ export default function App() {
       rowCount *= 2;
       linesCleared++;
     }
+
+    const tSpinType = aiPieceRef.current ? getSpinType(aiBoardRef.current, aiPieceRef.current, aiLastMoveRef.current) : null;
+    const pieceTypeId = aiPieceRef.current?.typeId ?? 1;
     
     if (linesCleared > 0) {
-      aiClearingLinesRef.current.push(...clearedY.map((y, i) => ({
-        y: y + linesCleared - 1 - i,
+      const originalRows = clearedY.map((y, i) => ({
+        y: Math.max(0, y - i),
         blocks: clearedBlocks[i],
+      }));
+
+      aiClearingLinesRef.current.push(...originalRows.map((r) => ({
+        y: r.y,
+        blocks: r.blocks,
         timer: 150
       })));
       
       aiComboRef.current++;
       
-      const tSpinType = aiPieceRef.current ? getSpinType(aiBoardRef.current, aiPieceRef.current, aiLastMoveRef.current) : null;
       const isB2bClear = linesCleared === 4 || tSpinType !== null;
-      
       const isPerfectClear = checkPerfectClear(aiBoardRef.current);
       
       const garbage = calculateGarbage(
@@ -1113,15 +1488,29 @@ export default function App() {
       }
       setP1Garbage(p1GarbageQueueRef.current);
       setAiGarbage(aiGarbageQueueRef.current);
+
+      emitClearVisuals(
+        'ai',
+        originalRows,
+        tSpinType,
+        aiB2bCounterRef.current,
+        aiComboRef.current,
+        isPerfectClear,
+        remainingGarbage,
+        pieceTypeId
+      );
     } else {
       aiComboRef.current = -1;
+      if (tSpinType !== null) {
+        emitClearVisuals('ai', [], tSpinType, aiB2bCounterRef.current, 0, false, 0, pieceTypeId);
+      }
     }
     
     if (newScore > 0) {
       setAiScore(prev => prev + newScore);
       playClearSound();
     }
-  }, []);
+  }, [emitClearVisuals]);
 
   const getPieceFromSequence = useCallback((index: number) => {
     while (pieceSequenceRef.current.length <= index) {
@@ -1165,6 +1554,7 @@ export default function App() {
       typeId = nextPiecesRef.current.shift()!;
       nextPiecesRef.current.push(getPieceFromSequence(p1PieceIndexRef.current++));
       setNextPieces([...nextPiecesRef.current]);
+      setNextAnimKey(k => k + 1);
     }
 
     const matrix = SHAPES[typeId];
@@ -1188,12 +1578,13 @@ export default function App() {
       gameOverRef.current = true;
       setIsPlaying(false);
       playGameOverSound();
+      ensureVfxLoop();
     } else {
       if (isAiEnabledRef.current) {
         p1AiTargetRef.current = calculateBestMove(boardRef.current, pieceRef.current, nextPiecesRef.current[0], aiDifficultyRef.current, p1B2bCounterRef.current, p1ComboRef.current);
       }
     }
-  }, [collide, initNextPieces, handling.dcd, calculateBestMove, getPieceFromSequence]);
+  }, [collide, initNextPieces, handling.dcd, calculateBestMove, getPieceFromSequence, ensureVfxLoop]);
 
   const aiSpawnPiece = useCallback(() => {
     if (aiNextPiecesRef.current.length === 0) {
@@ -1203,6 +1594,7 @@ export default function App() {
     const typeId = aiNextPiecesRef.current.shift()!;
     aiNextPiecesRef.current.push(getPieceFromSequence(aiPieceIndexRef.current++));
     setAiNextPieces([...aiNextPiecesRef.current]);
+    setAiNextAnimKey(k => k + 1);
 
     const matrix = SHAPES[typeId];
     const x = Math.floor(COLS / 2) - Math.floor(matrix[0].length / 2);
@@ -1218,39 +1610,60 @@ export default function App() {
       aiGameOverRef.current = true;
       setIsPlaying(false);
       playGameOverSound();
+      ensureVfxLoop();
     } else {
       aiTargetRef.current = calculateBestMove(aiBoardRef.current, aiPieceRef.current, aiNextPiecesRef.current[0], aiDifficultyRef.current, aiB2bCounterRef.current, aiComboRef.current);
     }
-  }, [getPieceFromSequence, aiInitNextPieces, calculateBestMove, collide]);
+  }, [getPieceFromSequence, aiInitNextPieces, calculateBestMove, collide, ensureVfxLoop]);
 
   const lockPiece = useCallback(() => {
     if (!pieceRef.current) return;
+    emitLockFlashVfx(
+      p1VfxRef.current,
+      pieceRef.current.matrix,
+      pieceRef.current.x,
+      pieceRef.current.y,
+      COLORS,
+      animSettingsRef.current.pieceLockJuice
+    );
     merge(boardRef.current, pieceRef.current);
     sweep();
     
     if (p1GarbageQueueRef.current > 0) {
       boardRef.current = applyGarbage(boardRef.current, p1GarbageQueueRef.current);
+      applyBoardImpulse(p1VfxRef.current, 0, -140, animSettingsRef.current.boardBounce);
       p1GarbageQueueRef.current = 0;
       setP1Garbage(0);
     }
     
+    syncDangerFeverState();
     setHasHeldBoth(false);
     spawnPiece();
-  }, [merge, sweep, spawnPiece, setHasHeldBoth]);
+  }, [merge, sweep, spawnPiece, setHasHeldBoth, syncDangerFeverState]);
 
   const aiLockPiece = useCallback(() => {
     if (!aiPieceRef.current) return;
+    emitLockFlashVfx(
+      aiVfxRef.current,
+      aiPieceRef.current.matrix,
+      aiPieceRef.current.x,
+      aiPieceRef.current.y,
+      COLORS,
+      animSettingsRef.current.pieceLockJuice
+    );
     merge(aiBoardRef.current, aiPieceRef.current);
     aiSweep();
     
     if (aiGarbageQueueRef.current > 0) {
       aiBoardRef.current = applyGarbage(aiBoardRef.current, aiGarbageQueueRef.current);
+      applyBoardImpulse(aiVfxRef.current, 0, -140, animSettingsRef.current.boardBounce);
       aiGarbageQueueRef.current = 0;
       setAiGarbage(0);
     }
     
+    syncDangerFeverState();
     aiSpawnPiece();
-  }, [merge, aiSweep, aiSpawnPiece]);
+  }, [merge, aiSweep, aiSpawnPiece, syncDangerFeverState]);
 
   const playerDrop = useCallback(() => {
     if (!pieceRef.current) return;
@@ -1320,28 +1733,66 @@ export default function App() {
 
   const aiHardDrop = useCallback(() => {
     if (!aiPieceRef.current) return;
+    const startY = aiPieceRef.current.y;
     let moved = false;
     while (!collide(aiBoardRef.current, aiPieceRef.current)) {
       aiPieceRef.current.y++;
       moved = true;
     }
     aiPieceRef.current.y--;
+    const endY = aiPieceRef.current.y;
     if (moved) {
       aiLastMoveRef.current = { type: 'hardDrop' };
+      const dist = Math.max(1, endY - startY);
+      emitHardDropVfx(
+        aiVfxRef.current,
+        aiPieceRef.current.matrix,
+        aiPieceRef.current.x,
+        startY,
+        endY,
+        COLORS[aiPieceRef.current.typeId],
+        BLOCK_SIZE,
+        animSettingsRef.current.hardDropTrails
+      );
+      applyBoardImpulse(
+        aiVfxRef.current,
+        0,
+        Math.min(180, 60 + dist * 7),
+        animSettingsRef.current.boardBounce
+      );
     }
     aiLockPiece();
   }, [collide, aiLockPiece]);
 
   const playerHardDrop = useCallback(() => {
     if (!pieceRef.current) return;
+    const startY = pieceRef.current.y;
     let moved = false;
     while (!collide(boardRef.current, pieceRef.current)) {
       pieceRef.current.y++;
       moved = true;
     }
     pieceRef.current.y--;
+    const endY = pieceRef.current.y;
     if (moved) {
       p1LastMoveRef.current = { type: 'hardDrop' };
+      const dist = Math.max(1, endY - startY);
+      emitHardDropVfx(
+        p1VfxRef.current,
+        pieceRef.current.matrix,
+        pieceRef.current.x,
+        startY,
+        endY,
+        COLORS[pieceRef.current.typeId],
+        BLOCK_SIZE,
+        animSettingsRef.current.hardDropTrails
+      );
+      applyBoardImpulse(
+        p1VfxRef.current,
+        0,
+        Math.min(180, 60 + dist * 7),
+        animSettingsRef.current.boardBounce
+      );
     }
     lockPiece();
     dropCounterRef.current = 0;
@@ -1433,6 +1884,14 @@ export default function App() {
     }
     
     if (rotated) {
+      emitRotationGhostVfx(
+        p1VfxRef.current,
+        prevMatrix,
+        prevX,
+        prevY,
+        COLORS[piece.typeId],
+        animSettingsRef.current.pieceLockJuice
+      );
       p1LastMoveRef.current = { type: 'rotate', kickIndex };
       playRotateSound();
       
@@ -1462,6 +1921,7 @@ export default function App() {
     if (hasHeldRef.current || !pieceRef.current) return;
 
     const currentTypeId = pieceRef.current.typeId;
+    setHoldAnimKey(k => k + 1);
 
     if (heldPiece === null) {
       setHeldPiece(currentTypeId);
@@ -1574,6 +2034,7 @@ export default function App() {
           if (p1AiTimerRef.current > delayMs) p1AiTimerRef.current = delayMs; // Cap to prevent infinite growth
           const target = p1AiTargetRef.current;
           const piece = pieceRef.current;
+          const startY = piece.y;
           
           piece.rotationState = target.rotation;
           let matrix = SHAPES[piece.typeId];
@@ -1581,6 +2042,25 @@ export default function App() {
           piece.matrix = matrix;
           piece.x = target.x;
           piece.y = target.y;
+
+          if (target.y > startY) {
+            emitHardDropVfx(
+              p1VfxRef.current,
+              piece.matrix,
+              piece.x,
+              startY,
+              target.y,
+              COLORS[piece.typeId],
+              BLOCK_SIZE,
+              animSettingsRef.current.hardDropTrails
+            );
+            applyBoardImpulse(
+              p1VfxRef.current,
+              0,
+              Math.min(160, 50 + (target.y - startY) * 6),
+              animSettingsRef.current.boardBounce
+            );
+          }
           
           p1LastMoveRef.current = target.lastMove;
           lockPiece();
@@ -1649,6 +2129,7 @@ export default function App() {
           if (aiTimerRef.current > delayMs) aiTimerRef.current = delayMs; // Cap to prevent infinite growth
           const target = aiTargetRef.current;
           const piece = aiPieceRef.current;
+          const startY = piece.y;
           
           piece.rotationState = target.rotation;
           let matrix = SHAPES[piece.typeId];
@@ -1656,6 +2137,25 @@ export default function App() {
           piece.matrix = matrix;
           piece.x = target.x;
           piece.y = target.y;
+
+          if (target.y > startY) {
+            emitHardDropVfx(
+              aiVfxRef.current,
+              piece.matrix,
+              piece.x,
+              startY,
+              target.y,
+              COLORS[piece.typeId],
+              BLOCK_SIZE,
+              animSettingsRef.current.hardDropTrails
+            );
+            applyBoardImpulse(
+              aiVfxRef.current,
+              0,
+              Math.min(160, 50 + (target.y - startY) * 6),
+              animSettingsRef.current.boardBounce
+            );
+          }
           
           aiLastMoveRef.current = target.lastMove;
           aiLockPiece();
@@ -1665,9 +2165,10 @@ export default function App() {
       }
     }
     
+    stepAndRenderVfx(deltaTime);
     draw();
     requestRef.current = requestAnimationFrame(update);
-  }, [draw, playerDrop, pollGamepad, playerMove, playerSoftDropToBottom, handling, lockPiece, collide, playerRotate, playerHardDrop, aiRotate, aiMove, aiHardDrop, aiLockPiece, calculateBestMove]);
+  }, [draw, stepAndRenderVfx, playerDrop, pollGamepad, playerMove, playerSoftDropToBottom, handling, lockPiece, collide, playerRotate, playerHardDrop, aiRotate, aiMove, aiHardDrop, aiLockPiece, calculateBestMove]);
 
   const startGame = () => {
     pieceSequenceRef.current = [];
@@ -1714,6 +2215,17 @@ export default function App() {
     lowestYRef.current = 0;
     
     aiDropCounterRef.current = 0;
+
+    p1VfxRef.current = createBoardVfxState();
+    aiVfxRef.current = createBoardVfxState();
+    arenaVfxRef.current = createArenaVfxState();
+    setP1Callouts([]);
+    setAiCallouts([]);
+    setP1Danger(false);
+    setP1Fever(false);
+    setAiDanger(false);
+    setAiFever(false);
+    setP1DemoGlow('none');
     
     initNextPieces();
     aiInitNextPieces();
@@ -1727,11 +2239,135 @@ export default function App() {
     isPlayingRef.current = true;
   };
 
+  const handleToggleAnimation = useCallback((key: AnimationKey) => {
+    setAnimationSettings((prev) => {
+      const next = { ...prev, [key]: !prev[key] };
+      animSettingsRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleSoloAnimation = useCallback((key: AnimationKey) => {
+    const next: AnimationSettings = {
+      hardDropTrails: key === 'hardDropTrails',
+      boardBounce: key === 'boardBounce',
+      pieceLockJuice: key === 'pieceLockJuice',
+      lineClearShatter: key === 'lineClearShatter',
+      garbageBeams: key === 'garbageBeams',
+      actionCallouts: key === 'actionCallouts',
+      queueAnimations: key === 'queueAnimations',
+      dangerFeverGlow: key === 'dangerFeverGlow',
+      uiTransitions: key === 'uiTransitions',
+    };
+    animSettingsRef.current = next;
+    setAnimationSettings(next);
+    draw();
+  }, [draw]);
+
+  const handleSetAllAnimations = useCallback((enabled: boolean) => {
+    const next: AnimationSettings = {
+      hardDropTrails: enabled,
+      boardBounce: enabled,
+      pieceLockJuice: enabled,
+      lineClearShatter: enabled,
+      garbageBeams: enabled,
+      actionCallouts: enabled,
+      queueAnimations: enabled,
+      dangerFeverGlow: enabled,
+      uiTransitions: enabled,
+    };
+    animSettingsRef.current = next;
+    setAnimationSettings(next);
+    draw();
+  }, [draw]);
+
+  const triggerAnimationDemo = useCallback((key: AnimationKey) => {
+    const p1Vfx = p1VfxRef.current;
+
+    if (key === 'hardDropTrails') {
+      const pieceIds = [1, 6, 3, 2, 5];
+      const id = pieceIds[Math.floor(Math.random() * pieceIds.length)];
+      const matrix = SHAPES[id];
+      emitHardDropVfx(p1Vfx, matrix, 3, 1, 15, COLORS[id], BLOCK_SIZE, true);
+    } else if (key === 'boardBounce') {
+      applyBoardImpulse(p1Vfx, 0, 210, true);
+      setTimeout(() => {
+        applyBoardImpulse(p1VfxRef.current, (Math.random() > 0.5 ? 1 : -1) * 160, 120, true);
+      }, 180);
+    } else if (key === 'pieceLockJuice') {
+      const tMatrix = SHAPES[6];
+      const rotatedT = rotateMatrix(tMatrix, 1);
+      emitRotationGhostVfx(p1Vfx, tMatrix, 3, 9, COLORS[6], true);
+      setTimeout(() => {
+        emitRotationGhostVfx(p1VfxRef.current, rotatedT, 4, 11, COLORS[6], true);
+        emitLockFlashVfx(p1VfxRef.current, rotatedT, 4, 12, COLORS, true);
+        ensureVfxLoop();
+      }, 95);
+    } else if (key === 'lineClearShatter') {
+      const demoRows = [14, 15, 16, 17].map((y, idx) => ({
+        y,
+        blocks: Array.from({ length: COLS }, (_, x) => ((x + idx) % 7) + 1),
+      }));
+      emitLineClearVfx(p1Vfx, demoRows, COLORS, BLOCK_SIZE, COLS, true, true);
+    } else if (key === 'garbageBeams') {
+      const fromEl = canvasRef.current;
+      const toEl = aiGarbageBarRef.current;
+      if (fromEl && toEl) {
+        emitGarbageBeamVfx(
+          arenaVfxRef.current,
+          fromEl.getBoundingClientRect(),
+          toEl.getBoundingClientRect(),
+          8,
+          'ai',
+          '#ef4444',
+          true
+        );
+      }
+    } else if (key === 'actionCallouts') {
+      const step = demoCalloutStepRef.current % 3;
+      demoCalloutStepRef.current++;
+      if (step === 0) {
+        pushCallout('p1', 'T-SPIN DOUBLE', '#c084fc', '#a855f7', undefined, 'B2B ×2 • 4 COMBO');
+      } else if (step === 1) {
+        pushCallout('p1', 'QUAD', '#22d3ee', '#06b6d4', undefined, 'B2B ×3');
+      } else {
+        pushCallout('p1', 'PERFECT CLEAR', '#fde047', '#eab308', 'ALL CLEAR +10', '6 COMBO');
+      }
+      emitConfettiVfx(p1Vfx, BLOCK_SIZE, COLS, ROWS, true);
+    } else if (key === 'queueAnimations') {
+      if (!isPlayingRef.current) {
+        setDemoHoldPiece((prev) => (prev === null ? 6 : (prev % 7) + 1));
+        setDemoNextPieces((prev) => [prev[1], prev[2], ((prev[2] % 7) + 1)]);
+      }
+      setHoldAnimKey((k) => k + 1);
+      setNextAnimKey((k) => k + 1);
+    } else if (key === 'dangerFeverGlow') {
+      demoGlowToggleRef.current = !demoGlowToggleRef.current;
+      const mode = demoGlowToggleRef.current ? 'danger' : 'fever';
+      setP1DemoGlow(mode);
+      if (mode === 'danger') {
+        p1Vfx.demoDangerTimer = 2400;
+        p1Vfx.demoFeverTimer = 0;
+      } else {
+        p1Vfx.demoFeverTimer = 2400;
+        p1Vfx.demoDangerTimer = 0;
+      }
+    } else if (key === 'uiTransitions') {
+      const palette = ['#06b6d4', '#a855f7', '#f97316', '#22c55e'];
+      const col = palette[Math.floor(Math.random() * palette.length)];
+      setP1Ambient((prev) => ({ color: col, pulseKey: prev.pulseKey + 1 }));
+      setScoreDemoPulseKey((k) => k + 1);
+    }
+
+    ensureVfxLoop();
+  }, [ensureVfxLoop, pushCallout]);
+
   const exportSettings = () => {
     const settings = {
       keybindings,
       gamepadBindings,
-      handling
+      handling,
+      animationSettings,
     };
     const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(settings, null, 2));
     const downloadAnchorNode = document.createElement('a');
@@ -1753,6 +2389,7 @@ export default function App() {
         if (json.keybindings) setKeybindings(json.keybindings);
         if (json.gamepadBindings) setGamepadBindings(json.gamepadBindings);
         if (json.handling) setHandling(json.handling);
+        if (json.animationSettings) setAnimationSettings({ ...DEFAULT_ANIMATION_SETTINGS, ...json.animationSettings });
       } catch (err) {
         console.error("Failed to parse settings file", err);
         alert("Invalid settings file.");
@@ -1778,6 +2415,14 @@ export default function App() {
       if (requestRef.current) cancelAnimationFrame(requestRef.current);
     };
   }, [isPlaying, gameOver, update]);
+
+  useEffect(() => {
+    return () => {
+      if (vfxIdleRequestRef.current !== null) {
+        cancelAnimationFrame(vfxIdleRequestRef.current);
+      }
+    };
+  }, []);
 
   // Keyboard controls
   useEffect(() => {
@@ -1993,26 +2638,81 @@ export default function App() {
     e.preventDefault();
   };
 
+  const p1ShowDanger = animationSettings.dangerFeverGlow && (p1Danger || p1DemoGlow === 'danger');
+  const p1ShowFever = animationSettings.dangerFeverGlow && !p1ShowDanger && (p1Fever || p1DemoGlow === 'fever');
+  const aiShowDanger = animationSettings.dangerFeverGlow && aiDanger;
+  const aiShowFever = animationSettings.dangerFeverGlow && !aiShowDanger && aiFever;
+
+  const displayedHold = isPlaying || gameOver ? heldPiece : demoHoldPiece;
+  const displayedNext = isPlaying || gameOver ? nextPieces.slice(0, 3) : (nextPieces.length > 0 ? nextPieces.slice(0, 3) : demoNextPieces);
+
   return (
-    <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center font-sans text-slate-100 p-4">
-      <div className="mb-8 text-center">
+    <div className={`min-h-screen bg-slate-950 flex flex-col items-center justify-center font-sans text-slate-100 p-4 relative overflow-x-hidden ${showAnimations ? 'pb-44' : ''}`}>
+      {/* Full-viewport overlay canvas for cross-arena garbage beams */}
+      <canvas
+        ref={arenaCanvasRef}
+        className="fixed inset-0 pointer-events-none z-40"
+      />
+
+      <div className="mb-8 text-center relative z-10">
         <h1 className="text-5xl font-bold tracking-tight text-white mb-3">Tetris Battle</h1>
         <p className="text-slate-400 text-lg">Play against the AI!</p>
       </div>
       
-      <div className="flex flex-col xl:flex-row gap-8 items-center xl:items-start justify-center w-full max-w-[1400px]">
+      <div className="flex flex-col xl:flex-row gap-8 items-center xl:items-start justify-center w-full max-w-[1400px] relative z-10">
         {/* Player 1 Area */}
-        <div className="flex gap-4">
+        <div className="flex gap-4 relative">
+          {/* Reactive ambient spotlight behind P1 board */}
+          {animationSettings.uiTransitions && (
+            <motion.div
+              key={p1Ambient.pulseKey}
+              initial={{ opacity: p1Ambient.pulseKey > 0 ? 0.45 : 0.14, scale: p1Ambient.pulseKey > 0 ? 1.08 : 1 }}
+              animate={{ opacity: 0.14, scale: 1 }}
+              transition={{ duration: 0.7, ease: 'easeOut' }}
+              className="absolute -inset-6 rounded-[40px] blur-3xl pointer-events-none -z-10"
+              style={{
+                background: `radial-gradient(circle at center, ${p1Ambient.color}55 0%, transparent 70%)`,
+              }}
+            />
+          )}
+
           <div className="flex flex-col gap-4">
             <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Hold</h3>
-              <div className="h-16 flex items-center justify-center">
-                {heldPiece ? <MiniPiece typeId={heldPiece} disabled={hasHeld} /> : <span className="text-slate-600 text-sm">Empty</span>}
+              <div className="h-16 flex items-center justify-center overflow-hidden">
+                {displayedHold ? (
+                  animationSettings.queueAnimations ? (
+                    <motion.div
+                      key={`${displayedHold}-${holdAnimKey}`}
+                      initial={{ scale: 0.65, y: -10, opacity: 0.2 }}
+                      animate={{ scale: 1, y: 0, opacity: 1 }}
+                      transition={{ type: 'spring', stiffness: 460, damping: 24 }}
+                    >
+                      <MiniPiece typeId={displayedHold} disabled={hasHeld} />
+                    </motion.div>
+                  ) : (
+                    <MiniPiece typeId={displayedHold} disabled={hasHeld} />
+                  )
+                ) : (
+                  <span className="text-slate-600 text-sm">Empty</span>
+                )}
               </div>
             </div>
             <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Score</h3>
-              <div className="text-2xl font-mono font-bold text-cyan-400">{score}</div>
+              {animationSettings.uiTransitions ? (
+                <motion.div
+                  key={`${score}-${scoreDemoPulseKey}`}
+                  initial={{ scale: score > 0 || scoreDemoPulseKey > 0 ? 1.24 : 1, color: '#ffffff' }}
+                  animate={{ scale: 1, color: '#22d3ee' }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+                  className="text-2xl font-mono font-bold text-cyan-400"
+                >
+                  {score}
+                </motion.div>
+              ) : (
+                <div className="text-2xl font-mono font-bold text-cyan-400">{score}</div>
+              )}
             </div>
             <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
@@ -2020,29 +2720,110 @@ export default function App() {
             </div>
           </div>
 
-          <div className="relative bg-slate-900 p-4 rounded-3xl border-4 border-slate-800 shadow-2xl flex gap-3">
-            <div className="w-3 bg-slate-950 rounded-full overflow-hidden flex flex-col justify-end border border-slate-800 relative">
+          <div
+            ref={p1BoardBoxRef}
+            className={`relative bg-slate-900 p-4 rounded-3xl border-4 border-slate-800 shadow-2xl flex gap-3 will-change-transform ${
+              p1ShowDanger ? 'animate-danger-pulse' : p1ShowFever ? 'animate-fever-aura' : ''
+            }`}
+          >
+            <div
+              ref={p1GarbageBarRef}
+              className={`w-3 bg-slate-950 rounded-full overflow-hidden flex flex-col justify-end border border-slate-800 relative transition-shadow ${
+                animationSettings.garbageBeams && p1Garbage > 0 ? 'shadow-[0_0_12px_rgba(239,68,68,0.65)]' : ''
+              }`}
+            >
               <div 
                 className="bg-red-500 w-full transition-all duration-300 absolute bottom-0" 
                 style={{ height: `${Math.min(100, (p1Garbage / ROWS) * 100)}%` }}
               />
+              {animationSettings.garbageBeams && p1GarbageSurgeKey > 0 && (
+                <motion.div
+                  key={p1GarbageSurgeKey}
+                  initial={{ opacity: 0.95 }}
+                  animate={{ opacity: 0 }}
+                  transition={{ duration: 0.4 }}
+                  className="absolute inset-0 bg-white pointer-events-none"
+                />
+              )}
             </div>
-            <canvas
-              ref={canvasRef}
-              width={COLS * BLOCK_SIZE}
-              height={ROWS * BLOCK_SIZE}
-              className="bg-slate-950 rounded-xl block"
-              onMouseDown={handleMouseDown}
-              onMouseMove={handleMouseMove}
-              onMouseUp={handleMouseUp}
-              onMouseLeave={handleMouseUp}
-              onContextMenu={e => e.preventDefault()}
-            />
+            <div className="relative">
+              <canvas
+                ref={canvasRef}
+                width={COLS * BLOCK_SIZE}
+                height={ROWS * BLOCK_SIZE}
+                className="bg-slate-950 rounded-xl block"
+                onMouseDown={handleMouseDown}
+                onMouseMove={handleMouseMove}
+                onMouseUp={handleMouseUp}
+                onMouseLeave={handleMouseUp}
+                onContextMenu={e => e.preventDefault()}
+              />
+
+              {/* Danger top vignette inside board */}
+              {p1ShowDanger && (
+                <div
+                  className="absolute inset-0 rounded-xl pointer-events-none"
+                  style={{
+                    background: 'radial-gradient(circle at 50% 15%, rgba(239,68,68,0.28) 0%, transparent 65%)',
+                  }}
+                />
+              )}
+
+              {/* Action Callout Floating Overlay (T-Spin, Combo, B2B, Quad, Perfect Clear) */}
+              {animationSettings.actionCallouts && (
+                <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center overflow-visible z-20">
+                  <AnimatePresence>
+                    {p1Callouts.map((c) => (
+                      <motion.div
+                        key={c.id}
+                        initial={{ opacity: 0, scale: 0.55, y: 18 }}
+                        animate={{ opacity: 1, scale: 1, y: -14 }}
+                        exit={{ opacity: 0, scale: 1.08, y: -42 }}
+                        transition={{ type: 'spring', stiffness: 460, damping: 24 }}
+                        className="text-center select-none my-1 px-3 py-1 rounded-xl bg-slate-950/65 backdrop-blur-[2px] border border-white/10 shadow-xl"
+                        style={{
+                          boxShadow: `0 0 24px ${c.accentColor}45`,
+                        }}
+                      >
+                        <div
+                          className="text-xl font-black tracking-wider uppercase drop-shadow"
+                          style={{ color: c.color }}
+                        >
+                          {c.title}
+                        </div>
+                        {c.subtitle && (
+                          <div className="text-xs font-extrabold tracking-widest text-yellow-300 uppercase mt-0.5">
+                            {c.subtitle}
+                          </div>
+                        )}
+                        {c.badge && (
+                          <div className="text-[11px] font-mono font-bold text-cyan-200 mt-0.5">
+                            {c.badge}
+                          </div>
+                        )}
+                      </motion.div>
+                    ))}
+                  </AnimatePresence>
+                </div>
+              )}
+            </div>
             {gameOver && (
-              <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl">
-                <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
-                <p className="text-slate-300 text-lg">Score: {score}</p>
-              </div>
+              animationSettings.uiTransitions ? (
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.92 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  transition={{ type: 'spring', stiffness: 320, damping: 26 }}
+                  className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl z-30"
+                >
+                  <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
+                  <p className="text-slate-300 text-lg">Score: {score}</p>
+                </motion.div>
+              ) : (
+                <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl z-30">
+                  <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
+                  <p className="text-slate-300 text-lg">Score: {score}</p>
+                </div>
+              )
             )}
           </div>
 
@@ -2050,10 +2831,22 @@ export default function App() {
             <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
               <div className="flex flex-col gap-6">
-                {nextPieces.slice(0, 3).map((typeId, i) => (
-                  <div key={i} className="flex justify-center">
-                    <MiniPiece typeId={typeId} />
-                  </div>
+                {displayedNext.map((typeId, i) => (
+                  animationSettings.queueAnimations ? (
+                    <motion.div
+                      key={`${i}-${typeId}-${nextAnimKey}`}
+                      initial={{ y: 12, opacity: 0.35, scale: 0.88 }}
+                      animate={{ y: 0, opacity: 1, scale: 1 }}
+                      transition={{ type: 'spring', stiffness: 420, damping: 26, delay: i * 0.03 }}
+                      className="flex justify-center"
+                    >
+                      <MiniPiece typeId={typeId} />
+                    </motion.div>
+                  ) : (
+                    <div key={i} className="flex justify-center">
+                      <MiniPiece typeId={typeId} />
+                    </div>
+                  )
                 ))}
               </div>
             </div>
@@ -2061,8 +2854,8 @@ export default function App() {
         </div>
 
         {/* VS Badge / Controls */}
-        <div className="flex flex-col gap-4 items-center justify-center xl:mt-32">
-          <div className="text-5xl font-black text-slate-700 italic mb-4">VS</div>
+        <div className="flex flex-col gap-4 items-center justify-center xl:mt-24">
+          <div className="text-5xl font-black text-slate-700 italic mb-2">VS</div>
           
           <div className="flex flex-col gap-3 w-48">
             {!isPlaying && (!gameOver && !aiGameOver) ? (
@@ -2085,13 +2878,28 @@ export default function App() {
             
             <button 
               onClick={() => setShowSettings(true)}
-              className="flex items-center justify-center gap-2 w-full py-4 bg-slate-800 hover:bg-slate-700 text-white rounded-xl font-bold transition-colors border border-slate-700"
+              className="flex items-center justify-center gap-2 w-full py-3.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl font-bold transition-colors border border-slate-700"
             >
               <Settings size={20} />
               Controls
             </button>
+
+            <button
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setShowAnimations((v) => !v);
+              }}
+              className={`flex items-center justify-center gap-2 w-full py-3.5 rounded-xl font-bold transition-colors border ${
+                showAnimations
+                  ? 'bg-cyan-600/25 border-cyan-500 text-cyan-300 shadow-lg shadow-cyan-500/10'
+                  : 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700'
+              }`}
+            >
+              <Sparkles size={19} />
+              Animations ({Object.values(animationSettings).filter(Boolean).length}/9)
+            </button>
             
-            <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-xl mt-2">
+            <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-xl mt-1">
               <div className="flex items-center justify-between mb-4">
                 <span className="text-slate-300 font-semibold text-sm">AI Auto-Play (P1)</span>
                 <button
@@ -2139,45 +2947,161 @@ export default function App() {
         </div>
 
         {/* Player 2 (AI) Area */}
-        <div className="flex gap-4">
+        <div className="flex gap-4 relative">
+          {animationSettings.uiTransitions && (
+            <motion.div
+              key={aiAmbient.pulseKey}
+              initial={{ opacity: aiAmbient.pulseKey > 0 ? 0.45 : 0.14, scale: aiAmbient.pulseKey > 0 ? 1.08 : 1 }}
+              animate={{ opacity: 0.14, scale: 1 }}
+              transition={{ duration: 0.7, ease: 'easeOut' }}
+              className="absolute -inset-6 rounded-[40px] blur-3xl pointer-events-none -z-10"
+              style={{
+                background: `radial-gradient(circle at center, ${aiAmbient.color}55 0%, transparent 70%)`,
+              }}
+            />
+          )}
+
           <div className="flex flex-col gap-4">
             <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
               <div className="flex flex-col gap-6">
                 {aiNextPieces.slice(0, 3).map((typeId, i) => (
-                  <div key={i} className="flex justify-center">
-                    <MiniPiece typeId={typeId} />
-                  </div>
+                  animationSettings.queueAnimations ? (
+                    <motion.div
+                      key={`${i}-${typeId}-${aiNextAnimKey}`}
+                      initial={{ y: 12, opacity: 0.35, scale: 0.88 }}
+                      animate={{ y: 0, opacity: 1, scale: 1 }}
+                      transition={{ type: 'spring', stiffness: 420, damping: 26, delay: i * 0.03 }}
+                      className="flex justify-center"
+                    >
+                      <MiniPiece typeId={typeId} />
+                    </motion.div>
+                  ) : (
+                    <div key={i} className="flex justify-center">
+                      <MiniPiece typeId={typeId} />
+                    </div>
+                  )
                 ))}
               </div>
             </div>
           </div>
 
-          <div className="relative bg-slate-900 p-4 rounded-3xl border-4 border-slate-800 shadow-2xl flex gap-3">
-            <canvas
-              ref={aiCanvasRef}
-              width={COLS * BLOCK_SIZE}
-              height={ROWS * BLOCK_SIZE}
-              className="bg-slate-950 rounded-xl block"
-            />
-            <div className="w-3 bg-slate-950 rounded-full overflow-hidden flex flex-col justify-end border border-slate-800 relative">
+          <div
+            ref={aiBoardBoxRef}
+            className={`relative bg-slate-900 p-4 rounded-3xl border-4 border-slate-800 shadow-2xl flex gap-3 will-change-transform ${
+              aiShowDanger ? 'animate-danger-pulse' : aiShowFever ? 'animate-fever-aura' : ''
+            }`}
+          >
+            <div className="relative">
+              <canvas
+                ref={aiCanvasRef}
+                width={COLS * BLOCK_SIZE}
+                height={ROWS * BLOCK_SIZE}
+                className="bg-slate-950 rounded-xl block"
+              />
+
+              {aiShowDanger && (
+                <div
+                  className="absolute inset-0 rounded-xl pointer-events-none"
+                  style={{
+                    background: 'radial-gradient(circle at 50% 15%, rgba(239,68,68,0.28) 0%, transparent 65%)',
+                  }}
+                />
+              )}
+
+              {animationSettings.actionCallouts && (
+                <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center overflow-visible z-20">
+                  <AnimatePresence>
+                    {aiCallouts.map((c) => (
+                      <motion.div
+                        key={c.id}
+                        initial={{ opacity: 0, scale: 0.55, y: 18 }}
+                        animate={{ opacity: 1, scale: 1, y: -14 }}
+                        exit={{ opacity: 0, scale: 1.08, y: -42 }}
+                        transition={{ type: 'spring', stiffness: 460, damping: 24 }}
+                        className="text-center select-none my-1 px-3 py-1 rounded-xl bg-slate-950/65 backdrop-blur-[2px] border border-white/10 shadow-xl"
+                        style={{
+                          boxShadow: `0 0 24px ${c.accentColor}45`,
+                        }}
+                      >
+                        <div
+                          className="text-xl font-black tracking-wider uppercase drop-shadow"
+                          style={{ color: c.color }}
+                        >
+                          {c.title}
+                        </div>
+                        {c.subtitle && (
+                          <div className="text-xs font-extrabold tracking-widest text-yellow-300 uppercase mt-0.5">
+                            {c.subtitle}
+                          </div>
+                        )}
+                        {c.badge && (
+                          <div className="text-[11px] font-mono font-bold text-cyan-200 mt-0.5">
+                            {c.badge}
+                          </div>
+                        )}
+                      </motion.div>
+                    ))}
+                  </AnimatePresence>
+                </div>
+              )}
+            </div>
+            <div
+              ref={aiGarbageBarRef}
+              className={`w-3 bg-slate-950 rounded-full overflow-hidden flex flex-col justify-end border border-slate-800 relative transition-shadow ${
+                animationSettings.garbageBeams && aiGarbage > 0 ? 'shadow-[0_0_12px_rgba(239,68,68,0.65)]' : ''
+              }`}
+            >
               <div 
                 className="bg-red-500 w-full transition-all duration-300 absolute bottom-0" 
                 style={{ height: `${Math.min(100, (aiGarbage / ROWS) * 100)}%` }}
               />
+              {animationSettings.garbageBeams && aiGarbageSurgeKey > 0 && (
+                <motion.div
+                  key={aiGarbageSurgeKey}
+                  initial={{ opacity: 0.95 }}
+                  animate={{ opacity: 0 }}
+                  transition={{ duration: 0.4 }}
+                  className="absolute inset-0 bg-white pointer-events-none"
+                />
+              )}
             </div>
             {aiGameOver && (
-              <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl">
-                <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
-                <p className="text-slate-300 text-lg">Score: {aiScore}</p>
-              </div>
+              animationSettings.uiTransitions ? (
+                <motion.div
+                  initial={{ opacity: 0, scale: 0.92 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  transition={{ type: 'spring', stiffness: 320, damping: 26 }}
+                  className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl z-30"
+                >
+                  <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
+                  <p className="text-slate-300 text-lg">Score: {aiScore}</p>
+                </motion.div>
+              ) : (
+                <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl z-30">
+                  <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
+                  <p className="text-slate-300 text-lg">Score: {aiScore}</p>
+                </div>
+              )
             )}
           </div>
 
           <div className="flex flex-col gap-4">
             <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Score</h3>
-              <div className="text-2xl font-mono font-bold text-cyan-400">{aiScore}</div>
+              {animationSettings.uiTransitions ? (
+                <motion.div
+                  key={aiScore}
+                  initial={{ scale: aiScore > 0 ? 1.24 : 1, color: '#ffffff' }}
+                  animate={{ scale: 1, color: '#22d3ee' }}
+                  transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+                  className="text-2xl font-mono font-bold text-cyan-400"
+                >
+                  {aiScore}
+                </motion.div>
+              ) : (
+                <div className="text-2xl font-mono font-bold text-cyan-400">{aiScore}</div>
+              )}
             </div>
             <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
@@ -2187,9 +3111,31 @@ export default function App() {
         </div>
       </div>
 
-      {showSettings && (
-        <div className="fixed inset-0 bg-slate-950/80 flex items-center justify-center z-50 backdrop-blur-sm p-4">
-          <div className="bg-slate-900 p-8 rounded-2xl border border-slate-800 shadow-2xl w-full max-w-md">
+      <AnimationStudio
+        isOpen={showAnimations}
+        onClose={() => setShowAnimations(false)}
+        settings={animationSettings}
+        onToggle={handleToggleAnimation}
+        onSolo={handleSoloAnimation}
+        onSetAll={handleSetAllAnimations}
+        onTriggerDemo={triggerAnimationDemo}
+      />
+
+      <AnimatePresence>
+        {showSettings && (
+          <motion.div
+            initial={animationSettings.uiTransitions ? { opacity: 0 } : false}
+            animate={{ opacity: 1 }}
+            exit={animationSettings.uiTransitions ? { opacity: 0 } : undefined}
+            className="fixed inset-0 bg-slate-950/80 flex items-center justify-center z-50 backdrop-blur-sm p-4"
+          >
+            <motion.div
+              initial={animationSettings.uiTransitions ? { opacity: 0, scale: 0.92, y: 14 } : false}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={animationSettings.uiTransitions ? { opacity: 0, scale: 0.94, y: 10 } : undefined}
+              transition={{ type: 'spring', stiffness: 380, damping: 28 }}
+              className="bg-slate-900 p-8 rounded-2xl border border-slate-800 shadow-2xl w-full max-w-md"
+            >
             <div className="flex justify-between items-center mb-6">
               <h2 className="text-2xl font-bold text-white">Controls</h2>
               <div className="flex items-center gap-2">
@@ -2364,9 +3310,10 @@ export default function App() {
                 Reset to Defaults
               </button>
             </div>
-          </div>
-        </div>
-      )}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 }
