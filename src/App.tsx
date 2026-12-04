@@ -20,6 +20,7 @@ import {
   resolveTarget,
 } from './ai';
 import {
+  ANIMATION_CATALOG,
   AnimationKey,
   AnimationSettings,
   CalloutItem,
@@ -409,7 +410,7 @@ export default function App() {
   const [paused, setPaused] = useState(false);
   
   const [showSettings, setShowSettings] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<'keyboard' | 'gamepad' | 'handling'>('keyboard');
+  const [settingsTab, setSettingsTab] = useState<'keyboard' | 'gamepad' | 'handling' | 'graphics'>('keyboard');
   const [showAnimations, setShowAnimations] = useState(false);
   
   const [animationSettings, setAnimationSettings] = useState<AnimationSettings>(() => {
@@ -2992,22 +2993,7 @@ export default function App() {
               className="flex items-center justify-center gap-2 w-full py-3.5 bg-slate-800 hover:bg-slate-700 text-white rounded-xl font-bold transition-colors border border-slate-700"
             >
               <Settings size={20} />
-              Controls
-            </button>
-
-            <button
-              onClick={(e) => {
-                e.currentTarget.blur();
-                setShowAnimations((v) => !v);
-              }}
-              className={`flex items-center justify-center gap-2 w-full py-3.5 rounded-xl font-bold transition-colors border ${
-                showAnimations
-                  ? 'bg-cyan-600/25 border-cyan-500 text-cyan-300 shadow-lg shadow-cyan-500/10'
-                  : 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700'
-              }`}
-            >
-              <Sparkles size={19} />
-              Animations ({Object.values(animationSettings).filter(Boolean).length}/9)
+              Options
             </button>
             
             <div className="bg-slate-900 p-4 rounded-xl border border-slate-800 shadow-xl mt-1">
@@ -3292,10 +3278,10 @@ export default function App() {
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={animationSettings.uiTransitions ? { opacity: 0, scale: 0.94, y: 10 } : undefined}
               transition={{ type: 'spring', stiffness: 380, damping: 28 }}
-              className="bg-slate-900 p-8 rounded-2xl border border-slate-800 shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto"
+              className="bg-slate-900 p-8 rounded-2xl border border-slate-800 shadow-2xl w-full max-w-lg max-h-[90vh] overflow-y-auto"
             >
             <div className="flex justify-between items-center mb-6">
-              <h2 className="text-2xl font-bold text-white">Controls</h2>
+              <h2 className="text-2xl font-bold text-white">Options</h2>
               <div className="flex items-center gap-2">
                 <button 
                   onClick={exportSettings} 
@@ -3327,24 +3313,30 @@ export default function App() {
               </div>
             </div>
 
-            <div className="flex gap-4 mb-6 border-b border-slate-800 pb-2">
+            <div className="flex gap-2 sm:gap-4 mb-6 border-b border-slate-800 pb-2 overflow-x-auto">
               <button 
                 onClick={() => setSettingsTab('keyboard')}
-                className={`pb-2 px-2 font-semibold transition-colors ${settingsTab === 'keyboard' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-slate-500 hover:text-slate-300'}`}
+                className={`pb-2 px-2 font-semibold transition-colors whitespace-nowrap ${settingsTab === 'keyboard' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-slate-500 hover:text-slate-300'}`}
               >
                 Keyboard
               </button>
               <button 
                 onClick={() => setSettingsTab('gamepad')}
-                className={`pb-2 px-2 font-semibold transition-colors ${settingsTab === 'gamepad' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-slate-500 hover:text-slate-300'}`}
+                className={`pb-2 px-2 font-semibold transition-colors whitespace-nowrap ${settingsTab === 'gamepad' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-slate-500 hover:text-slate-300'}`}
               >
                 Gamepad
               </button>
               <button 
                 onClick={() => setSettingsTab('handling')}
-                className={`pb-2 px-2 font-semibold transition-colors ${settingsTab === 'handling' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-slate-500 hover:text-slate-300'}`}
+                className={`pb-2 px-2 font-semibold transition-colors whitespace-nowrap ${settingsTab === 'handling' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-slate-500 hover:text-slate-300'}`}
               >
                 Handling
+              </button>
+              <button 
+                onClick={() => setSettingsTab('graphics')}
+                className={`pb-2 px-2 font-semibold transition-colors whitespace-nowrap ${settingsTab === 'graphics' ? 'text-cyan-400 border-b-2 border-cyan-400' : 'text-slate-500 hover:text-slate-300'}`}
+              >
+                Graphics
               </button>
             </div>
             
@@ -3493,13 +3485,100 @@ export default function App() {
                 </div>
               </div>
             )}
+
+            {settingsTab === 'graphics' && (
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/80">
+                  <span className="text-xs font-mono text-slate-400">
+                    {Object.values(animationSettings).filter(Boolean).length} / {ANIMATION_CATALOG.length} FX enabled
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleSetAllAnimations(true)}
+                      className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 transition-colors"
+                    >
+                      Enable All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleSetAllAnimations(false)}
+                      className="px-2.5 py-1 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-slate-300 border border-slate-700 transition-colors"
+                    >
+                      Disable All
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowSettings(false);
+                        setShowAnimations(true);
+                      }}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs font-semibold bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-300 border border-cyan-500/30 transition-colors"
+                      title="Open interactive one-by-one preview bar on the boards"
+                    >
+                      <Sparkles size={12} />
+                      Preview
+                    </button>
+                  </div>
+                </div>
+
+                <div className="space-y-2.5">
+                  {ANIMATION_CATALOG.map((item) => {
+                    const enabled = animationSettings[item.key];
+                    return (
+                      <div
+                        key={item.key}
+                        onClick={() => handleToggleAnimation(item.key)}
+                        className="flex items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/60 border border-slate-800 hover:border-slate-700 transition-colors cursor-pointer"
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className="w-2.5 h-2.5 rounded-full shrink-0"
+                              style={{ backgroundColor: item.accent }}
+                            />
+                            <span className="text-sm font-semibold text-slate-100 truncate">
+                              {item.name}
+                            </span>
+                            <span className="text-[10px] uppercase tracking-wider font-semibold px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700/80 shrink-0">
+                              {item.category}
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-400 mt-1 leading-snug">
+                            {item.description}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleToggleAnimation(item.key);
+                          }}
+                          className={`w-11 h-6 rounded-full transition-colors relative shrink-0 ${
+                            enabled ? 'bg-cyan-500' : 'bg-slate-700'
+                          }`}
+                          aria-label={`Toggle ${item.name}`}
+                        >
+                          <div
+                            className={`w-4 h-4 rounded-full bg-white absolute top-1 transition-transform ${
+                              enabled ? 'translate-x-6' : 'translate-x-1'
+                            }`}
+                          />
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             
             <div className="mt-8 pt-6 border-t border-slate-800">
               <button 
                 onClick={() => {
                   if (settingsTab === 'keyboard') setKeybindings(DEFAULT_KEYBINDINGS);
                   else if (settingsTab === 'gamepad') setGamepadBindings(DEFAULT_GAMEPAD_BINDINGS);
-                  else setHandling(DEFAULT_HANDLING);
+                  else if (settingsTab === 'handling') setHandling(DEFAULT_HANDLING);
+                  else handleSetAllAnimations(true);
                 }}
                 className="w-full py-3 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded-xl font-medium transition-colors"
               >
