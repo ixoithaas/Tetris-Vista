@@ -8,7 +8,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "test:ai": "tsx scripts/ai-check.ts",
+    "bench:ai": "tsx scripts/scorecard.ts",
+    "sweep:ai": "tsx scripts/sweep.ts",
+    "test": "tsx scripts/ai-check.ts && tsx scripts/gamepad-check.ts"
   },
   "dependencies": {
     "@google/genai": "^1.29.0",

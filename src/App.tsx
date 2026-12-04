@@ -1,7 +1,24 @@
-import React, { useEffect, useRef, useState, useCallback } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Play, RotateCcw, Settings, X, Download, Upload, Sparkles } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { calculateGarbage } from './attackTable';
+import {
+  GamepadProbe,
+  buttonLabel,
+  detectPadFamily,
+  getPrimaryGamepad,
+  padFamilyName,
+  pressedButtons,
+  probeGamepad,
+} from './gamepad';
+import {
+  Difficulty,
+  DIFFICULTIES,
+  DIFFICULTY_LABELS,
+  DIFFICULTY_NOTES,
+  decide as aiDecide,
+  resolveTarget,
+} from './ai';
 import {
   AnimationKey,
   AnimationSettings,
@@ -61,18 +78,40 @@ const DEFAULT_KEYBINDINGS = {
   rotate: 'ArrowUp',
   rotateAntiClockwise: 'z',
   rotate180: 'a',
-  hold: 'c'
+  hold: 'c',
+  pause: 'Escape',
+  restart: 'r'
 };
 
+/** Pretty label for a key value captured from KeyboardEvent.key. */
+const keyLabel = (key: string): string => {
+  if (key === ' ') return 'Space';
+  if (key === 'Escape') return 'Esc';
+  if (key.startsWith('Arrow')) return key.slice(5);
+  return key.length === 1 ? key.toUpperCase() : key;
+};
+
+/**
+ * Defaults for a standard-mapping pad (Xbox / DualShock, which is what most
+ * controllers report). Index numbers are the W3C "standard gamepad" layout:
+ * 0 A/Cross, 1 B/Circle, 2 X/Square, 3 Y/Triangle, 4 LB/L1, 5 RB/R1,
+ * 12-14 D-pad up/down/left, 15 D-pad right.
+ *
+ * Clockwise on B, anticlockwise on A, 180 on X, hold on the right bumper, and
+ * the D-pad for movement — the layout that matches what players expect from a
+ * pad rather than the keyboard's Z/X/C.
+ */
 const DEFAULT_GAMEPAD_BINDINGS = {
   moveLeft: 14, // D-pad Left
   moveRight: 15, // D-pad Right
   softDrop: 13, // D-pad Down
   hardDrop: 12, // D-pad Up
-  rotate: 0,    // A / Cross
-  rotateAntiClockwise: 2, // X / Square
-  rotate180: 3, // Y / Triangle
-  hold: 4       // L1 / LB
+  rotate: 1,    // B / Circle
+  rotateAntiClockwise: 0, // A / Cross
+  rotate180: 2, // X / Square
+  hold: 5,      // RB / R1
+  pause: 9,     // Start / Options / Plus
+  restart: 8    // Back / Create / Minus
 };
 
 const DEFAULT_HANDLING = {
@@ -130,115 +169,6 @@ const rotateMatrix = (matrix: number[][], dir: number) => {
   return matrix;
 };
 
-function evaluateBoard(board: number[][], difficulty: 'easy' | 'medium' | 'hard') {
-  let aggregateHeight = 0;
-  let holes = 0;
-  let bumpiness = 0;
-  let maxHeight = 0;
-  let coveredCells = 0;
-  
-  const heights = new Array(COLS).fill(0);
-  
-  for (let x = 0; x < COLS; x++) {
-    let blockSeen = false;
-    let colHoles = 0;
-    for (let y = 0; y < ROWS; y++) {
-      if (board[y][x] !== 0) {
-        if (!blockSeen) {
-          heights[x] = ROWS - y;
-          maxHeight = Math.max(maxHeight, heights[x]);
-          blockSeen = true;
-        }
-      } else {
-        if (blockSeen) {
-          colHoles++;
-          holes++;
-        }
-      }
-    }
-    if (colHoles > 0) {
-      // The number of blocks covering the holes in this column
-      let blocksAboveHoles = heights[x] - colHoles;
-      coveredCells += blocksAboveHoles;
-    }
-  }
-
-  let highestWellDepth = 0;
-  
-  for (let x = 0; x < COLS; x++) {
-    aggregateHeight += heights[x];
-    
-    if (x < COLS - 1) {
-      bumpiness += Math.abs(heights[x] - heights[x + 1]);
-    }
-  }
-  
-  if (difficulty === 'easy') {
-    return -0.8 * aggregateHeight - 0.1 * holes;
-  }
-  
-  if (difficulty === 'medium') {
-    return -0.510066 * aggregateHeight - 0.35663 * holes - 0.184483 * bumpiness;
-  }
-  
-  // 'hard' difficulty
-  
-  let score = 0;
-  score -= aggregateHeight * 5;
-  score -= holes * 3500; // Increased penalization for bad building causing holes
-  score -= coveredCells * 400; // Increased penalization for placing things over holes making them inaccessible
-  score -= bumpiness * 20;
-  
-  let maxH = 0;
-  let minH = ROWS;
-  for (let x = 0; x < COLS; x++) {
-      if (heights[x] > maxH) maxH = heights[x];
-      // Exclude edge wells from minH calculation if they are intentionally deep
-      if ((x === 0 || x === COLS - 1) && heights[x] < minH) {
-          // Check if it's a valid well
-          let isWell = true;
-          if (x===0 && heights[1] <= heights[0]) isWell = false;
-          if (x===COLS-1 && heights[COLS-2] <= heights[COLS-1]) isWell = false;
-          if (!isWell) minH = Math.min(minH, heights[x]);
-      } else {
-          minH = Math.min(minH, heights[x]);
-      }
-      
-      let leftHeight = x === 0 ? ROWS : heights[x - 1];
-      let rightHeight = x === COLS - 1 ? ROWS : heights[x + 1];
-      if (leftHeight > heights[x] && rightHeight > heights[x]) {
-         let depth = Math.min(leftHeight, rightHeight) - heights[x];
-         if (x === 0 || x === COLS - 1) {
-            // Only reward edge wells for tetrises
-            highestWellDepth = Math.max(highestWellDepth, depth);
-         } else {
-            if (depth >= 3) {
-               // Highly penalize I-dependencies / 2-wide dependencies in the middle of the board
-               score -= depth * 800; // Drastic penalty for deep internal dependencies
-            } else {
-               // Normal bumpiness penalty for middle holes
-               score -= depth * 40;
-            }
-         }
-      }
-  }
-
-  // Punish an uneven board (discounting intentional edge well)
-  if (maxH - minH > 4) {
-      score -= (maxH - minH) * 15 * (maxH / 10);
-  }
-  
-  if (maxHeight > 12) {
-     score -= Math.pow(maxHeight - 12, 2) * 50; 
-  }
-
-  if (highestWellDepth >= 3) {
-     score += highestWellDepth * 60; // Strongly reward deep well for Tetrises
-  }
-
-  return score;
-}
-
 let audioCtx: AudioContext | null = null;
 const getAudioCtx = () => {
   if (!audioCtx) {
@@ -287,17 +217,34 @@ function createEmptyBoard() {
   return Array.from({ length: ROWS }, () => Array(COLS).fill(0));
 }
 
-function MiniPiece({ typeId, disabled = false }: { typeId: number, disabled?: boolean }) {
-  if (!typeId) return null;
+/**
+ * A piece drawn small, for the Hold and Next boxes.
+ *
+ * Drawn on a `<canvas>` rather than as a grid of divs. The div version was
+ * correct markup but repainted a dozen small bordered boxes with overlays
+ * inside a 128 px panel every time the queue moved; at speed the browser's
+ * compositor kept stale tiles around, which showed up as cells of different
+ * pieces bleeding into each other. A canvas is one element: it is cleared and
+ * redrawn in a single paint, so a slot can only ever show one piece.
+ *
+ * Every preview occupies the same 4x2 cell slot (80x40 px) with the trimmed
+ * shape centred inside it, so the queue never changes size and nothing around
+ * it moves.
+ */
+const MINI_CELL = 20;
+const MINI_COLS = 4;
+const MINI_ROWS = 2;
+const MINI_W = MINI_COLS * MINI_CELL;
+const MINI_H = MINI_ROWS * MINI_CELL;
+
+/** Shape with its empty rows/columns trimmed away, so it can be centred. */
+function trimmedShape(typeId: number): { cells: number[][], w: number, h: number } {
   const matrix = SHAPES[typeId];
-  const color = COLORS[typeId];
-  
-  // Trim empty rows and columns for better centering
   let minX = matrix[0].length;
   let maxX = 0;
   let minY = matrix.length;
   let maxY = 0;
-  
+
   matrix.forEach((row, y) => {
     row.forEach((val, x) => {
       if (val) {
@@ -309,41 +256,70 @@ function MiniPiece({ typeId, disabled = false }: { typeId: number, disabled?: bo
     });
   });
 
-  const trimmedMatrix = [];
+  const cells: number[][] = [];
   for (let y = minY; y <= maxY; y++) {
-    const row = [];
-    for (let x = minX; x <= maxX; x++) {
-      row.push(matrix[y][x]);
-    }
-    trimmedMatrix.push(row);
+    const row: number[] = [];
+    for (let x = minX; x <= maxX; x++) row.push(matrix[y][x]);
+    cells.push(row);
   }
+  return { cells, w: maxX - minX + 1, h: maxY - minY + 1 };
+}
+
+const MiniPiece = memo(function MiniPiece({ typeId, disabled = false }: { typeId: number, disabled?: boolean }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  // Layout effect so the piece is on screen in the same frame the slot changes;
+  // a passive effect leaves one blank frame, which is visible at speed.
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    // Back the canvas at the display resolution so the blocks stay crisp.
+    const dpr = Math.min(window.devicePixelRatio || 1, 3);
+    if (canvas.width !== MINI_W * dpr || canvas.height !== MINI_H * dpr) {
+      canvas.width = MINI_W * dpr;
+      canvas.height = MINI_H * dpr;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, MINI_W, MINI_H);
+    if (!typeId) return;
+
+    const { cells, w, h } = trimmedShape(typeId);
+    const color = COLORS[typeId];
+    const ox = Math.round((MINI_W - w * MINI_CELL) / 2);
+    const oy = Math.round((MINI_H - h * MINI_CELL) / 2);
+
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (!cells[y][x]) continue;
+        const px = ox + x * MINI_CELL;
+        const py = oy + y * MINI_CELL;
+
+        ctx.fillStyle = color;
+        ctx.fillRect(px, py, MINI_CELL, MINI_CELL);
+
+        // Same gloss the board blocks have: a light top edge and left edge.
+        ctx.fillStyle = 'rgba(255,255,255,0.20)';
+        ctx.fillRect(px, py, MINI_CELL, MINI_CELL / 4);
+        ctx.fillRect(px, py, MINI_CELL / 4, MINI_CELL);
+
+        ctx.strokeStyle = 'rgba(0,0,0,0.5)';
+        ctx.lineWidth = 1;
+        ctx.strokeRect(px + 0.5, py + 0.5, MINI_CELL - 1, MINI_CELL - 1);
+      }
+    }
+  }, [typeId]);
 
   return (
-    <div className={`flex flex-col ${disabled ? 'opacity-50 grayscale' : ''}`}>
-      {trimmedMatrix.map((row, y) => (
-        <div key={y} className="flex">
-          {row.map((val, x) => (
-            <div 
-              key={x} 
-              className="w-5 h-5 relative"
-              style={{
-                backgroundColor: val ? color : 'transparent',
-                border: val ? '1px solid rgba(0,0,0,0.5)' : 'none',
-              }}
-            >
-              {val ? (
-                <>
-                  <div className="absolute top-0 left-0 right-0 h-1/4 bg-white/20" />
-                  <div className="absolute top-0 left-0 bottom-0 w-1/4 bg-white/20" />
-                </>
-              ) : null}
-            </div>
-          ))}
-        </div>
-      ))}
-    </div>
+    <canvas
+      ref={canvasRef}
+      style={{ width: MINI_W, height: MINI_H, display: 'block' }}
+      className={disabled ? 'opacity-50 grayscale' : ''}
+    />
   );
-}
+});
 
 const checkPerfectClear = (board: number[][]) => {
   for (let y = 0; y < ROWS; y++) {
@@ -354,6 +330,14 @@ const checkPerfectClear = (board: number[][]) => {
   return true;
 };
 
+/**
+ * The board-space T-spin rule (three-corner rule + mini detection).
+ *
+ * This reads the *cleared* board, so any material this piece placed is gone and
+ * the corners can only be seen for rows that survived the clear. The renderer and
+ * the AI therefore also record the rule result at lock time, when the board still
+ * contains the piece; `spinAtLock` is preferred whenever it is available.
+ */
 const getSpinType = (
   board: number[][],
   piece: { typeId: number, x: number, y: number, rotationState: number },
@@ -361,7 +345,7 @@ const getSpinType = (
 ): 'normal' | 'mini' | null => {
   if (!lastMove || lastMove.type !== 'rotate') return null;
 
-  if (piece.typeId === 6) { // T piece
+  if (piece.typeId === 6) {
     const corners = [
       { x: piece.x, y: piece.y },         // Top-left
       { x: piece.x + 2, y: piece.y },     // Top-right
@@ -371,7 +355,8 @@ const getSpinType = (
 
     let occupiedCorners = 0;
     const occupied = corners.map(c => {
-      const isOccupied = c.y < 0 || c.y >= ROWS || c.x < 0 || c.x >= COLS || board[c.y][c.x] !== 0;
+      const isOccupied =
+        c.y < 0 || c.y >= ROWS || c.x < 0 || c.x >= COLS || board[c.y][c.x] !== 0;
       if (isOccupied) occupiedCorners++;
       return isOccupied;
     });
@@ -396,10 +381,6 @@ const getSpinType = (
     if (lastMove.kickIndex === 4) return 'normal';
     if (frontCornersOccupied === 2) return 'normal';
     return 'mini';
-  } else if ([1, 2, 3, 5, 7].includes(piece.typeId)) { // I, J, L, S, Z pieces
-    if (lastMove.kickIndex && lastMove.kickIndex > 0) {
-      return 'normal';
-    }
   }
   return null;
 };
@@ -425,6 +406,7 @@ export default function App() {
   const [p1Garbage, setP1Garbage] = useState(0);
   const [gameOver, setGameOver] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [paused, setPaused] = useState(false);
   
   const [showSettings, setShowSettings] = useState(false);
   const [settingsTab, setSettingsTab] = useState<'keyboard' | 'gamepad' | 'handling'>('keyboard');
@@ -480,6 +462,17 @@ export default function App() {
   const [demoNextPieces, setDemoNextPieces] = useState<number[]>([6, 1, 3]);
   const [scoreDemoPulseKey, setScoreDemoPulseKey] = useState(0);
   
+  /**
+   * `versus` is the two-board battle; `solo` (shown as "Single Player") is one
+   * board with no opponent, no garbage and nothing to do but stack — a marathon
+   * run. Single Player is the default: it is the mode the site opens in, and the
+   * first option in the switcher.
+   */
+  const [gameMode, setGameMode] = useState<'versus' | 'solo'>('solo');
+  const gameModeRef = useRef(gameMode);
+  useEffect(() => { gameModeRef.current = gameMode; }, [gameMode]);
+  const [lines, setLines] = useState(0);
+
   const [isAiEnabled, setIsAiEnabled] = useState(false);
   const isAiEnabledRef = useRef(isAiEnabled);
   useEffect(() => { isAiEnabledRef.current = isAiEnabled; }, [isAiEnabled]);
@@ -488,7 +481,7 @@ export default function App() {
   const aiPpsRef = useRef(aiPps);
   useEffect(() => { aiPpsRef.current = aiPps; }, [aiPps]);
   
-  const [aiDifficulty, setAiDifficulty] = useState<'easy' | 'medium' | 'hard'>('medium');
+  const [aiDifficulty, setAiDifficulty] = useState<Difficulty>('medium');
   const aiDifficultyRef = useRef(aiDifficulty);
   useEffect(() => { aiDifficultyRef.current = aiDifficulty; }, [aiDifficulty]);
   
@@ -500,6 +493,18 @@ export default function App() {
   
   const [gamepadBindings, setGamepadBindings] = useState(DEFAULT_GAMEPAD_BINDINGS);
   const [listeningGamepadKey, setListeningGamepadKey] = useState<string | null>(null);
+  const [gamepadInfo, setGamepadInfo] = useState<{
+    probe: GamepadProbe['status'];
+    id: string | null;
+    mapping: string | null;
+    pressed: number[];
+  }>({
+    probe: 'none',
+    id: null,
+    mapping: null,
+    pressed: [],
+  });
+  const padPressedRef = useRef<Set<number>>(new Set());
   
   const [handling, setHandling] = useState(DEFAULT_HANDLING);
   
@@ -528,10 +533,12 @@ export default function App() {
   const p1ComboRef = useRef<number>(-1);
   const p1B2bCounterRef = useRef<number>(0);
   const p1LastMoveRef = useRef<{ type: 'move' | 'rotate' | 'drop' | 'hardDrop', kickIndex?: number } | null>(null);
+  const p1SpinAtLockRef = useRef<'normal' | 'mini' | null>(null);
   
   const aiComboRef = useRef<number>(-1);
   const aiB2bCounterRef = useRef<number>(0);
   const aiLastMoveRef = useRef<{ type: 'move' | 'rotate' | 'drop' | 'hardDrop', kickIndex?: number } | null>(null);
+  const aiSpinAtLockRef = useRef<'normal' | 'mini' | null>(null);
   
   const p1ClearingLinesRef = useRef<{ y: number, blocks: number[], timer: number }[]>([]);
   const aiClearingLinesRef = useRef<{ y: number, blocks: number[], timer: number }[]>([]);
@@ -539,6 +546,20 @@ export default function App() {
   const aiDropCounterRef = useRef<number>(0);
   const aiTargetRef = useRef<{x: number, y: number, rotation: number, lastMove: any} | null>(null);
   const aiTimerRef = useRef(0);
+
+  // ---- AI brain state (shared by both boards) ------------------------------
+  const [aiHold, setAiHold] = useState<number | null>(null);
+  const aiHoldRef = useRef<number | null>(null);
+  const aiCanHoldRef = useRef(true);
+  const p1CanHoldRef = useRef(true);
+  // The garbage queue a plan was made against. If it moves while the piece is
+  // still in the air, re-plan: a clear cancels queued rows, but only if the bot
+  // knows they are there.
+  const p1PlanGarbageRef = useRef(0);
+  const aiPlanGarbageRef = useRef(0);
+  const [aiStrategy, setAiStrategy] = useState<{ label: string; detail: string } | null>(null);
+  const aiStrategyRef = useRef<{ label: string; detail: string } | null>(null);
+  const aiDecisionIdRef = useRef(0);
   
   const [heldPiece, setHeldPiece] = useState<number | null>(null);
   const [hasHeld, setHasHeld] = useState(false);
@@ -570,10 +591,30 @@ export default function App() {
   const lowestYRef = useRef(0);
 
   const isPlayingRef = useRef(isPlaying);
+  const pausedRef = useRef(false);
+  /** startGame lives further down the component; the pad poller needs it here. */
+  const startGameRef = useRef<() => void>(() => {});
   const gameOverRef = useRef(gameOver);
 
   useEffect(() => { isPlayingRef.current = isPlaying; }, [isPlaying]);
   useEffect(() => { gameOverRef.current = gameOver; }, [gameOver]);
+
+  /**
+   * Pause stops the simulation but leaves the animation loop running, so the
+   * controller can still unpause. Held movement keys are dropped on the way in
+   * so nothing fires the moment play resumes.
+   */
+  const togglePause = useCallback(() => {
+    if (!isPlayingRef.current || gameOverRef.current) return;
+    const next = !pausedRef.current;
+    pausedRef.current = next;
+    setPaused(next);
+    keysRef.current = { left: false, right: false, down: false };
+    activeDirRef.current = 0;
+    dasTimerRef.current = 0;
+    arrTimerRef.current = 0;
+    if (!next) lastTimeRef.current = performance.now();
+  }, []);
 
   const collide = useCallback((board: number[][], piece: {matrix: number[][], x: number, y: number}) => {
     const m = piece.matrix;
@@ -600,257 +641,6 @@ export default function App() {
     });
   }, []);
 
-  const calculateBestMove = useCallback((board: number[][], piece: any, nextPieceTypeId: number, difficulty: 'easy' | 'medium' | 'hard', currentB2B: number = 0, currentCombo: number = -1) => {
-    let bestScore = -Infinity;
-    let bestMove = null;
-
-    interface State {
-      x: number;
-      y: number;
-      r: number;
-      lastMove: { type: 'move' | 'rotate' | 'drop' | 'hardDrop', kickIndex?: number } | null;
-    }
-
-    const getValidPlacements = (simBoard: number[][], pieceTypeId: number, startX: number, startY: number, startR: number) => {
-      const queue: State[] = [{ x: startX, y: startY, r: startR, lastMove: null }];
-      const visited = new Set<string>();
-      visited.add(`${startX},${startY},${startR}`);
-      const placements: State[] = [];
-
-      const checkCollision = (x: number, y: number, r: number) => {
-        let matrix = SHAPES[pieceTypeId];
-        for (let i = 0; i < r; i++) matrix = rotateMatrix(matrix, 1);
-        return collide(simBoard, { matrix, x, y });
-      };
-
-      if (checkCollision(startX, startY, startR)) return [];
-
-      let head = 0;
-      while (head < queue.length) {
-        const curr = queue[head++];
-
-        if (checkCollision(curr.x, curr.y + 1, curr.r)) {
-          placements.push(curr);
-        }
-
-        // Down
-        if (!checkCollision(curr.x, curr.y + 1, curr.r)) {
-          const key = `${curr.x},${curr.y + 1},${curr.r}`;
-          if (!visited.has(key)) {
-            visited.add(key);
-            queue.push({ x: curr.x, y: curr.y + 1, r: curr.r, lastMove: { type: 'drop' } });
-          }
-        }
-        // Left
-        if (!checkCollision(curr.x - 1, curr.y, curr.r)) {
-          const key = `${curr.x - 1},${curr.y},${curr.r}`;
-          if (!visited.has(key)) {
-            visited.add(key);
-            queue.push({ x: curr.x - 1, y: curr.y, r: curr.r, lastMove: { type: 'move' } });
-          }
-        }
-        // Right
-        if (!checkCollision(curr.x + 1, curr.y, curr.r)) {
-          const key = `${curr.x + 1},${curr.y},${curr.r}`;
-          if (!visited.has(key)) {
-            visited.add(key);
-            queue.push({ x: curr.x + 1, y: curr.y, r: curr.r, lastMove: { type: 'move' } });
-          }
-        }
-        // Rotate CW & CCW
-        if (pieceTypeId !== 4) {
-          for (const dir of [1, -1]) {
-            const nextR = (curr.r + (dir === 1 ? 1 : 3)) % 4;
-            const transition = `${curr.r}->${nextR}`;
-            const kickData = pieceTypeId === 1 ? KICK_DATA_I[transition] : KICK_DATA_JLSTZ[transition];
-            
-            for (let i = 0; i < kickData.length; i++) {
-              const kick = kickData[i];
-              const nx = curr.x + kick.x;
-              const ny = curr.y - kick.y;
-              if (!checkCollision(nx, ny, nextR)) {
-                const key = `${nx},${ny},${nextR}`;
-                if (!visited.has(key)) {
-                  visited.add(key);
-                  queue.push({ x: nx, y: ny, r: nextR, lastMove: { type: 'rotate', kickIndex: i } });
-                }
-                break;
-              }
-            }
-          }
-        }
-      }
-      return placements;
-    };
-
-    const placements = getValidPlacements(board, piece.typeId, piece.x, piece.y, piece.rotationState);
-
-    for (const p of placements) {
-      let matrix = SHAPES[piece.typeId];
-      for(let i=0; i<p.r; i++) matrix = rotateMatrix(matrix, 1);
-      const testPiece = { matrix, x: p.x, y: p.y, typeId: piece.typeId, rotationState: p.r };
-      
-      const newBoard = board.map(row => [...row]);
-      testPiece.matrix.forEach((row: number[], y: number) => {
-        row.forEach((value: number, px: number) => {
-          if (value !== 0 && newBoard[y + testPiece.y]) {
-            newBoard[y + testPiece.y][px + testPiece.x] = value;
-          }
-        });
-      });
-
-      let linesCleared = 0;
-      const simBoard = newBoard.map(row => [...row]);
-      for (let y = ROWS - 1; y >= 0; y--) {
-        if (simBoard[y].every(cell => cell !== 0)) {
-          simBoard.splice(y, 1);
-          simBoard.unshift(new Array(COLS).fill(0));
-          linesCleared++;
-          y++;
-        }
-      }
-
-      const spinType = getSpinType(board, testPiece, p.lastMove);
-      const isPerfectClear = checkPerfectClear(simBoard);
-      
-      let nextB2B = currentB2B;
-      let nextCombo = linesCleared > 0 ? (currentCombo >= 0 ? currentCombo + 1 : 0) : -1;
-      
-      if (linesCleared === 4 || spinType !== null) {
-        nextB2B++;
-      } else if (linesCleared > 0) {
-        nextB2B = 0;
-      }
-      
-      const garbage = calculateGarbage(linesCleared, spinType, nextB2B > 1 ? nextB2B : 0, Math.max(0, nextCombo), isPerfectClear);
-
-      let maxSimHeight = 0;
-      for (let x = 0; x < COLS; x++) {
-        for (let y = 0; y < ROWS; y++) {
-          if (simBoard[y][x] !== 0) {
-            maxSimHeight = Math.max(maxSimHeight, ROWS - y);
-            break;
-          }
-        }
-      }
-
-      let score = evaluateBoard(simBoard, difficulty);
-      
-      if (difficulty === 'hard') {
-        let moveValue = garbage * 1000;
-        if (isPerfectClear) moveValue += 100000;
-        
-        if (linesCleared > 0 && garbage <= 1 && spinType === null && linesCleared < 4) {
-           // Weak clears (single/double without spin)
-           let penalty = linesCleared * 1000;
-           if (maxSimHeight >= 14) {
-              penalty = 0; // Panic mode: allow any clears for survival when high
-           } else if (maxSimHeight >= 10) {
-              penalty *= 0.5; // Reduced penalty when moderately high
-           }
-           moveValue -= penalty; // Penalize weak clears to promote setups
-        }
-        if (spinType && linesCleared === 0) {
-           moveValue += 1000; // Reward achieving a spin placement for setups strongly
-        }
-        
-        score += moveValue;
-      }
-
-      if (difficulty === 'hard' && nextPieceTypeId) {
-        const nextStartX = Math.floor(COLS / 2) - Math.floor(SHAPES[nextPieceTypeId][0].length / 2);
-        const nextPlacements = getValidPlacements(simBoard, nextPieceTypeId, nextStartX, 0, 0);
-        
-        let bestNextScore = -Infinity;
-        for (const np of nextPlacements) {
-          let nMatrix = SHAPES[nextPieceTypeId];
-          for(let i=0; i<np.r; i++) nMatrix = rotateMatrix(nMatrix, 1);
-          const nTestPiece = { matrix: nMatrix, x: np.x, y: np.y, typeId: nextPieceTypeId, rotationState: np.r };
-          
-          const nBoard = simBoard.map(row => [...row]);
-          nTestPiece.matrix.forEach((row: number[], y: number) => {
-            row.forEach((value: number, px: number) => {
-              if (value !== 0 && nBoard[y + nTestPiece.y]) {
-                nBoard[y + nTestPiece.y][px + nTestPiece.x] = value;
-              }
-            });
-          });
-
-          let nLinesCleared = 0;
-          const nSimBoard = nBoard.map(row => [...row]);
-          for (let y = ROWS - 1; y >= 0; y--) {
-            if (nSimBoard[y].every(cell => cell !== 0)) {
-              nSimBoard.splice(y, 1);
-              nSimBoard.unshift(new Array(COLS).fill(0));
-              nLinesCleared++;
-              y++;
-            }
-          }
-
-          const nSpinType = getSpinType(simBoard, nTestPiece, np.lastMove);
-          const nIsPerfectClear = checkPerfectClear(nSimBoard);
-          
-          let finalB2B = nextB2B;
-          let finalCombo = nLinesCleared > 0 ? (nextCombo >= 0 ? nextCombo + 1 : 0) : -1;
-          
-          if (nLinesCleared === 4 || nSpinType !== null) {
-            finalB2B++;
-          } else if (nLinesCleared > 0) {
-            finalB2B = 0;
-          }
-          
-          const nGarbage = calculateGarbage(nLinesCleared, nSpinType, finalB2B > 1 ? finalB2B : 0, Math.max(0, finalCombo), nIsPerfectClear);
-
-          let nMaxSimHeight = 0;
-          for (let x = 0; x < COLS; x++) {
-            for (let y = 0; y < ROWS; y++) {
-              if (nSimBoard[y][x] !== 0) {
-                nMaxSimHeight = Math.max(nMaxSimHeight, ROWS - y);
-                break;
-              }
-            }
-          }
-
-          let nScore = evaluateBoard(nSimBoard, difficulty);
-          
-          if (difficulty === 'hard') {
-             let nMoveValue = nGarbage * 1000;
-             if (nIsPerfectClear) nMoveValue += 100000;
-             if (nLinesCleared > 0 && nGarbage <= 1 && nSpinType === null && nLinesCleared < 4) {
-                let penalty = nLinesCleared * 1000;
-                if (nMaxSimHeight >= 14) {
-                   penalty = 0; // Panic mode
-                } else if (nMaxSimHeight >= 10) {
-                   penalty *= 0.5;
-                }
-                nMoveValue -= penalty;
-             }
-             if (nSpinType && nLinesCleared === 0) nMoveValue += 1000;
-             if (nIsPerfectClear) nMoveValue += 100000;
-             
-             nScore += nMoveValue;
-          }
-
-          if (nScore > bestNextScore) bestNextScore = nScore;
-        }
-        score = bestNextScore !== -Infinity ? score + bestNextScore * 0.5 : score;
-      }
-      
-      if (score > bestScore) {
-        bestScore = score;
-        bestMove = { x: p.x, y: p.y, rotation: p.r, lastMove: p.lastMove };
-      }
-    }
-    return bestMove;
-  }, [collide]);
-
-  useEffect(() => {
-    if (isAiEnabled && isPlaying && pieceRef.current) {
-      p1AiTargetRef.current = calculateBestMove(boardRef.current, pieceRef.current, nextPieces[0], aiDifficulty, p1B2bCounterRef.current, p1ComboRef.current);
-    } else {
-      p1AiTargetRef.current = null;
-    }
-  }, [isAiEnabled, isPlaying, calculateBestMove, nextPieces, aiDifficulty]);
 
   const drawMatrix = useCallback((matrix: number[][], offset: {x: number, y: number}, ctx: CanvasRenderingContext2D, isGhost: boolean | 'ai' = false) => {
     matrix.forEach((row, y) => {
@@ -1340,7 +1130,8 @@ export default function App() {
       linesCleared++;
     }
 
-    const tSpinType = pieceRef.current ? getSpinType(boardRef.current, pieceRef.current, p1LastMoveRef.current) : null;
+    const tSpinType = p1SpinAtLockRef.current
+      ?? (pieceRef.current ? getSpinType(boardRef.current, pieceRef.current, p1LastMoveRef.current) : null);
     const pieceTypeId = pieceRef.current?.typeId ?? 1;
     
     if (linesCleared > 0) {
@@ -1385,7 +1176,7 @@ export default function App() {
         }
       }
       
-      if (remainingGarbage > 0) {
+      if (remainingGarbage > 0 && gameModeRef.current !== 'solo') {
         aiGarbageQueueRef.current += remainingGarbage;
       }
       setAiGarbage(aiGarbageQueueRef.current);
@@ -1398,7 +1189,7 @@ export default function App() {
         p1B2bCounterRef.current,
         p1ComboRef.current,
         isPerfectClear,
-        remainingGarbage,
+        gameModeRef.current !== 'solo' ? remainingGarbage : 0,
         pieceTypeId
       );
     } else {
@@ -1412,6 +1203,7 @@ export default function App() {
       setScore(prev => prev + newScore);
       playClearSound();
     }
+    if (linesCleared > 0) setLines(prev => prev + linesCleared);
   }, [emitClearVisuals]);
 
   const aiSweep = useCallback(() => {
@@ -1438,7 +1230,8 @@ export default function App() {
       linesCleared++;
     }
 
-    const tSpinType = aiPieceRef.current ? getSpinType(aiBoardRef.current, aiPieceRef.current, aiLastMoveRef.current) : null;
+    const tSpinType = aiSpinAtLockRef.current
+      ?? (aiPieceRef.current ? getSpinType(aiBoardRef.current, aiPieceRef.current, aiLastMoveRef.current) : null);
     const pieceTypeId = aiPieceRef.current?.typeId ?? 1;
     
     if (linesCleared > 0) {
@@ -1542,6 +1335,39 @@ export default function App() {
     setAiNextPieces([...pieces]);
   }, [getPieceFromSequence]);
 
+  /**
+   * Runs the Zetris/MisaMino search for a board and returns the move to play.
+   *
+   * Both boards share this; they only differ in which state they read.
+   */
+  const planAiMove = useCallback((args: {
+    board: number[][];
+    pieceType: number;
+    queue: number[];
+    hold: number | null;
+    canHold: boolean;
+    b2b: number;
+    combo: number;
+    incomingGarbage: number;
+    difficulty: Difficulty;
+  }) => {
+    return aiDecide({
+      board: args.board,
+      current: args.pieceType,
+      queue: args.queue,
+      hold: args.hold,
+      canHold: args.canHold,
+      b2b: args.b2b,
+      combo: args.combo,
+      incomingGarbage: args.incomingGarbage,
+      difficulty: args.difficulty,
+      // Decision time tracks the AI's speed: at 10 PPS there are only 100 ms per
+      // piece, so a heavy search must thin out rather than stutter the frame.
+      timeBudgetMs: Math.max(8, Math.min(45, (1000 / Math.max(0.5, aiPpsRef.current)) * 0.6)),
+    });
+  }, []);
+
+
   const spawnPiece = useCallback((specificTypeId?: number) => {
     if (nextPiecesRef.current.length === 0) {
       initNextPieces();
@@ -1567,6 +1393,7 @@ export default function App() {
     };
     
     p1LastMoveRef.current = null;
+    p1SpinAtLockRef.current = null;
     
     lowestYRef.current = pieceRef.current.y;
     lockResetsRef.current = 0;
@@ -1580,21 +1407,89 @@ export default function App() {
       playGameOverSound();
       ensureVfxLoop();
     } else {
-      if (isAiEnabledRef.current) {
-        p1AiTargetRef.current = calculateBestMove(boardRef.current, pieceRef.current, nextPiecesRef.current[0], aiDifficultyRef.current, p1B2bCounterRef.current, p1ComboRef.current);
-      }
+      p1AiTargetRef.current = null;
     }
-  }, [collide, initNextPieces, handling.dcd, calculateBestMove, getPieceFromSequence, ensureVfxLoop]);
+  }, [collide, initNextPieces, handling.dcd, getPieceFromSequence, ensureVfxLoop]);
 
-  const aiSpawnPiece = useCallback(() => {
+  /** Recompute the autopilot target for the piece currently in play (P1). */
+  const planP1Move = useCallback(() => {
+    if (!pieceRef.current) return;
+    const decision = planAiMove({
+      board: boardRef.current,
+      pieceType: pieceRef.current.typeId,
+      queue: nextPiecesRef.current.slice(0, 5),
+      hold: heldPiece,
+      canHold: p1CanHoldRef.current,
+      b2b: p1B2bCounterRef.current,
+      combo: p1ComboRef.current,
+      incomingGarbage: p1GarbageQueueRef.current,
+      difficulty: aiDifficultyRef.current,
+    });
+    // Stamped even when there is no decision: otherwise a failed plan would
+    // re-run the search on every frame while the queue is unchanged.
+    p1PlanGarbageRef.current = p1GarbageQueueRef.current;
+    if (!decision) {
+      p1AiTargetRef.current = null;
+      return;
+    }
+    p1AiTargetRef.current = {
+      x: decision.placement.x,
+      y: decision.placement.y,
+      rotation: decision.placement.rotation,
+      lastMove: null,
+      spin: decision.placement.spin,
+      useHold: decision.useHold,
+    };
+  }, [planAiMove, heldPiece]);
+
+  /** Recompute the opponent's move for the piece currently in play. */
+  const planAiOpponentMove = useCallback(() => {
+    if (!aiPieceRef.current) return;
+    const decision = planAiMove({
+      board: aiBoardRef.current,
+      pieceType: aiPieceRef.current.typeId,
+      queue: aiNextPiecesRef.current.slice(0, 5),
+      hold: aiHoldRef.current,
+      canHold: aiCanHoldRef.current,
+      b2b: aiB2bCounterRef.current,
+      combo: aiComboRef.current,
+      incomingGarbage: aiGarbageQueueRef.current,
+      difficulty: aiDifficultyRef.current,
+    });
+    aiPlanGarbageRef.current = aiGarbageQueueRef.current;
+    if (!decision) {
+      aiTargetRef.current = null;
+      return;
+    }
+    aiTargetRef.current = {
+      x: decision.placement.x,
+      y: decision.placement.y,
+      rotation: decision.placement.rotation,
+      lastMove: null,
+      spin: decision.placement.spin,
+      useHold: decision.useHold,
+    };
+    aiStrategyRef.current = {
+      label: decision.label || decision.intent,
+      detail: aiDifficultyRef.current,
+    };
+    setAiStrategy(aiStrategyRef.current);
+  }, [planAiMove]);
+
+  const aiSpawnPiece = useCallback((specificTypeId?: number) => {
     if (aiNextPiecesRef.current.length === 0) {
       aiInitNextPieces();
     }
-    
-    const typeId = aiNextPiecesRef.current.shift()!;
-    aiNextPiecesRef.current.push(getPieceFromSequence(aiPieceIndexRef.current++));
-    setAiNextPieces([...aiNextPiecesRef.current]);
-    setAiNextAnimKey(k => k + 1);
+
+    let typeId: number;
+    if (specificTypeId !== undefined) {
+      typeId = specificTypeId;
+    } else {
+      typeId = aiNextPiecesRef.current.shift()!;
+      aiNextPiecesRef.current.push(getPieceFromSequence(aiPieceIndexRef.current++));
+      setAiNextPieces([...aiNextPiecesRef.current]);
+      setAiNextAnimKey(k => k + 1);
+    }
 
     const matrix = SHAPES[typeId];
     const x = Math.floor(COLS / 2) - Math.floor(matrix[0].length / 2);
@@ -1604,20 +1499,24 @@ export default function App() {
     aiPieceRef.current = piece;
     
     aiLastMoveRef.current = null;
+    aiSpinAtLockRef.current = null;
     
+    aiTargetRef.current = null;
     if (collide(aiBoardRef.current, piece)) {
       setAiGameOver(true);
       aiGameOverRef.current = true;
       setIsPlaying(false);
       playGameOverSound();
       ensureVfxLoop();
-    } else {
-      aiTargetRef.current = calculateBestMove(aiBoardRef.current, aiPieceRef.current, aiNextPiecesRef.current[0], aiDifficultyRef.current, aiB2bCounterRef.current, aiComboRef.current);
     }
-  }, [getPieceFromSequence, aiInitNextPieces, calculateBestMove, collide, ensureVfxLoop]);
+  }, [getPieceFromSequence, aiInitNextPieces, collide, ensureVfxLoop]);
 
   const lockPiece = useCallback(() => {
     if (!pieceRef.current) return;
+    // Judge the spin before the board changes: after the clear the piece's own
+    // cells are gone, and for a T-spin whose corners came from this piece the
+    // cleared board can no longer prove the spin.
+    p1SpinAtLockRef.current = getSpinType(boardRef.current, pieceRef.current, p1LastMoveRef.current);
     emitLockFlashVfx(
       p1VfxRef.current,
       pieceRef.current.matrix,
@@ -1638,11 +1537,14 @@ export default function App() {
     
     syncDangerFeverState();
     setHasHeldBoth(false);
+    p1CanHoldRef.current = true;
+    p1AiTargetRef.current = null;
     spawnPiece();
   }, [merge, sweep, spawnPiece, setHasHeldBoth, syncDangerFeverState]);
 
   const aiLockPiece = useCallback(() => {
     if (!aiPieceRef.current) return;
+    aiSpinAtLockRef.current = getSpinType(aiBoardRef.current, aiPieceRef.current, aiLastMoveRef.current);
     emitLockFlashVfx(
       aiVfxRef.current,
       aiPieceRef.current.matrix,
@@ -1660,8 +1562,10 @@ export default function App() {
       aiGarbageQueueRef.current = 0;
       setAiGarbage(0);
     }
-    
+
     syncDangerFeverState();
+    aiCanHoldRef.current = true;
+    aiTargetRef.current = null;
     aiSpawnPiece();
   }, [merge, aiSweep, aiSpawnPiece, syncDangerFeverState]);
 
@@ -1925,24 +1829,43 @@ export default function App() {
 
     if (heldPiece === null) {
       setHeldPiece(currentTypeId);
+      p1CanHoldRef.current = false;
       spawnPiece();
     } else {
       const previousHeld = heldPiece;
       setHeldPiece(currentTypeId);
+      p1CanHoldRef.current = false;
       spawnPiece(previousHeld);
     }
 
     setHasHeldBoth(true);
   }, [heldPiece, spawnPiece, setHasHeldBoth]);
 
+  /** Hold/swap for the opponent board (mirrors playerHold). */
+  const aiHoldPiece = useCallback(() => {
+    if (!aiCanHoldRef.current || !aiPieceRef.current) return;
+    const currentTypeId = aiPieceRef.current.typeId;
+    aiCanHoldRef.current = false;
+
+    if (aiHoldRef.current === null) {
+      aiHoldRef.current = currentTypeId;
+      setAiHold(currentTypeId);
+      aiSpawnPiece();
+    } else {
+      const previousHeld = aiHoldRef.current;
+      aiHoldRef.current = currentTypeId;
+      setAiHold(currentTypeId);
+      aiSpawnPiece(previousHeld);
+    }
+  }, [aiSpawnPiece]);
+
   const pollGamepad = useCallback(() => {
     if (showSettings) return; // Don't process game input while settings are open
     
-    const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
-    const gp = gamepads[0];
+    const gp = getPrimaryGamepad();
     if (!gp) return;
 
-    const state = {
+    const state: { [key: string]: boolean } = {
       left: gp.buttons[gamepadBindings.moveLeft]?.pressed || gp.axes[0] < -0.5,
       right: gp.buttons[gamepadBindings.moveRight]?.pressed || gp.axes[0] > 0.5,
       down: gp.buttons[gamepadBindings.softDrop]?.pressed || gp.axes[1] > 0.5,
@@ -1954,6 +1877,20 @@ export default function App() {
     };
 
     const last = lastGamepadStateRef.current;
+
+    // Pause and restart are read before anything else so they keep working
+    // while the simulation is stopped.
+    state.pause = gp.buttons[gamepadBindings.pause]?.pressed ?? false;
+    state.restart = gp.buttons[gamepadBindings.restart]?.pressed ?? false;
+    if (state.pause && !last.pause) togglePause();
+    if (state.restart && !last.restart) startGameRef.current();
+
+    const runOver = gameOverRef.current
+      && (gameModeRef.current === 'solo' || aiGameOverRef.current);
+    if (pausedRef.current || runOver) {
+      lastGamepadStateRef.current = state;
+      return;
+    }
 
     if (state.left && !last.left) {
       keysRef.current.left = true;
@@ -2006,13 +1943,35 @@ export default function App() {
     if (state.hold && !last.hold) playerHold();
 
     lastGamepadStateRef.current = state;
-  }, [playerMove, playerDrop, playerHardDrop, playerRotate, playerHold, playerSoftDropToBottom, gamepadBindings, showSettings, handling.sdf]);
+  }, [playerMove, playerDrop, playerHardDrop, playerRotate, playerHold, playerSoftDropToBottom, gamepadBindings, showSettings, handling.sdf, togglePause]);
 
   const update = useCallback((time = 0) => {
-    if (!isPlayingRef.current || (gameOverRef.current && aiGameOverRef.current)) return;
-    
-    const deltaTime = time - lastTimeRef.current;
+    const solo = gameModeRef.current === 'solo';
+    const runOver = gameOverRef.current && (solo || aiGameOverRef.current);
+
+    // Clamp the step: requestAnimationFrame stops while a tab is hidden, and the
+    // first timestamp after coming back is far in the future. Without this the
+    // board would take a second's worth of gravity (or more) in one frame.
+    const deltaTime = Math.min(time - lastTimeRef.current, 100);
     lastTimeRef.current = time;
+
+    if (!isPlayingRef.current) return;
+
+    if (runOver || pausedRef.current) {
+      // Nothing is simulating, but the loop keeps running so a controller can
+      // unpause or restart the run, and active VFX keep animating.
+      pollGamepad();
+      if (
+        hasActiveBoardVfx(p1VfxRef.current) ||
+        hasActiveBoardVfx(aiVfxRef.current) ||
+        hasActiveArenaVfx(arenaVfxRef.current)
+      ) {
+        stepAndRenderVfx(deltaTime);
+        draw();
+      }
+      requestRef.current = requestAnimationFrame(update);
+      return;
+    }
     
     // Process clearing lines animations
     if (p1ClearingLinesRef.current.length > 0) {
@@ -2026,44 +1985,61 @@ export default function App() {
     
     // Player 1 Update
     if (!gameOverRef.current) {
-      if (isAiEnabledRef.current && p1AiTargetRef.current && pieceRef.current) {
-        p1AiTimerRef.current += deltaTime;
-        const delayMs = 1000 / aiPpsRef.current;
-        if (p1AiTimerRef.current > delayMs) {
-          p1AiTimerRef.current -= delayMs;
-          if (p1AiTimerRef.current > delayMs) p1AiTimerRef.current = delayMs; // Cap to prevent infinite growth
-          const target = p1AiTargetRef.current;
-          const piece = pieceRef.current;
-          const startY = piece.y;
-          
-          piece.rotationState = target.rotation;
-          let matrix = SHAPES[piece.typeId];
-          for(let i=0; i<target.rotation; i++) matrix = rotateMatrix(matrix, 1);
-          piece.matrix = matrix;
-          piece.x = target.x;
-          piece.y = target.y;
+      if (isAiEnabledRef.current && pieceRef.current) {
+        // Re-plan when the piece changes and when garbage arrives mid-piece:
+        // a clear can cancel queued rows, but only if the bot knows about them.
+        if (!p1AiTargetRef.current || p1PlanGarbageRef.current !== p1GarbageQueueRef.current) planP1Move();
+        if (p1AiTargetRef.current) {
+          p1AiTimerRef.current += deltaTime;
+          const delayMs = 1000 / aiPpsRef.current;
+          if (p1AiTimerRef.current > delayMs) {
+            p1AiTimerRef.current -= delayMs;
+            if (p1AiTimerRef.current > delayMs) p1AiTimerRef.current = delayMs; // Cap to prevent infinite growth
+            const target = p1AiTargetRef.current;
+            const piece = pieceRef.current;
 
-          if (target.y > startY) {
-            emitHardDropVfx(
-              p1VfxRef.current,
-              piece.matrix,
-              piece.x,
-              startY,
-              target.y,
-              COLORS[piece.typeId],
-              BLOCK_SIZE,
-              animSettingsRef.current.hardDropTrails
-            );
-            applyBoardImpulse(
-              p1VfxRef.current,
-              0,
-              Math.min(160, 50 + (target.y - startY) * 6),
-              animSettingsRef.current.boardBounce
-            );
+            if (target.useHold && !hasHeldRef.current) {
+              playerHold();
+              p1AiTargetRef.current = null;
+            } else {
+              const startY = piece.y;
+              piece.rotationState = target.rotation;
+              let matrix = SHAPES[piece.typeId];
+              for (let i = 0; i < target.rotation; i++) matrix = rotateMatrix(matrix, 1);
+              const at = resolveTarget(boardRef.current, matrix, target.x, target.y);
+              piece.matrix = matrix;
+              piece.x = at.x;
+              piece.y = at.y;
+
+              if (at.y > startY) {
+                emitHardDropVfx(
+                  p1VfxRef.current,
+                  piece.matrix,
+                  piece.x,
+                  startY,
+                  at.y,
+                  COLORS[piece.typeId],
+                  BLOCK_SIZE,
+                  animSettingsRef.current.hardDropTrails
+                );
+                applyBoardImpulse(
+                  p1VfxRef.current,
+                  0,
+                  Math.min(160, 50 + (at.y - startY) * 6),
+                  animSettingsRef.current.boardBounce
+                );
+              }
+
+              // A tuck placement is only reachable with a kick, and the corner
+              // rule still has the final say. kickIndex 4 registers a finished
+              // T-spin as 'normal' (kickIndex 0 lets the corner rule decide a
+              // mini), matching how the search scored the move.
+              p1LastMoveRef.current = target.spin
+                ? { type: 'rotate', kickIndex: target.spin === 'mini' ? 0 : 4 }
+                : { type: 'hardDrop' };
+              lockPiece();
+            }
           }
-          
-          p1LastMoveRef.current = target.lastMove;
-          lockPiece();
         }
       } else {
         pollGamepad();
@@ -2120,57 +2096,77 @@ export default function App() {
     }
 
     // AI Update
-    if (!aiGameOverRef.current) {
-      if (aiTargetRef.current && aiPieceRef.current) {
-        aiTimerRef.current += deltaTime;
-        const delayMs = 1000 / aiPpsRef.current;
-        if (aiTimerRef.current > delayMs) {
-          aiTimerRef.current -= delayMs;
-          if (aiTimerRef.current > delayMs) aiTimerRef.current = delayMs; // Cap to prevent infinite growth
-          const target = aiTargetRef.current;
-          const piece = aiPieceRef.current;
-          const startY = piece.y;
-          
-          piece.rotationState = target.rotation;
-          let matrix = SHAPES[piece.typeId];
-          for(let i=0; i<target.rotation; i++) matrix = rotateMatrix(matrix, 1);
-          piece.matrix = matrix;
-          piece.x = target.x;
-          piece.y = target.y;
+    if (!solo && !aiGameOverRef.current) {
+      if (aiPieceRef.current) {
+        if (!aiTargetRef.current || aiPlanGarbageRef.current !== aiGarbageQueueRef.current) planAiOpponentMove();
+        if (aiTargetRef.current) {
+          aiTimerRef.current += deltaTime;
+          const delayMs = 1000 / aiPpsRef.current;
+          if (aiTimerRef.current > delayMs) {
+            aiTimerRef.current -= delayMs;
+            if (aiTimerRef.current > delayMs) aiTimerRef.current = delayMs; // Cap to prevent infinite growth
+            const target = aiTargetRef.current;
+            const piece = aiPieceRef.current;
 
-          if (target.y > startY) {
-            emitHardDropVfx(
-              aiVfxRef.current,
-              piece.matrix,
-              piece.x,
-              startY,
-              target.y,
-              COLORS[piece.typeId],
-              BLOCK_SIZE,
-              animSettingsRef.current.hardDropTrails
-            );
-            applyBoardImpulse(
-              aiVfxRef.current,
-              0,
-              Math.min(160, 50 + (target.y - startY) * 6),
-              animSettingsRef.current.boardBounce
-            );
+            if (target.useHold && aiCanHoldRef.current) {
+              aiHoldPiece();
+              aiTargetRef.current = null;
+            } else {
+              const startY = piece.y;
+              piece.rotationState = target.rotation;
+              let matrix = SHAPES[piece.typeId];
+              for (let i = 0; i < target.rotation; i++) matrix = rotateMatrix(matrix, 1);
+              const at = resolveTarget(aiBoardRef.current, matrix, target.x, target.y);
+              piece.matrix = matrix;
+              piece.x = at.x;
+              piece.y = at.y;
+
+              if (at.y > startY) {
+                emitHardDropVfx(
+                  aiVfxRef.current,
+                  piece.matrix,
+                  piece.x,
+                  startY,
+                  at.y,
+                  COLORS[piece.typeId],
+                  BLOCK_SIZE,
+                  animSettingsRef.current.hardDropTrails
+                );
+                applyBoardImpulse(
+                  aiVfxRef.current,
+                  0,
+                  Math.min(160, 50 + (at.y - startY) * 6),
+                  animSettingsRef.current.boardBounce
+                );
+              }
+
+              aiLastMoveRef.current = target.spin
+                ? { type: 'rotate', kickIndex: target.spin === 'mini' ? 0 : 4 }
+                : { type: 'hardDrop' };
+              aiLockPiece();
+            }
           }
-          
-          aiLastMoveRef.current = target.lastMove;
-          aiLockPiece();
         }
-      } else if (aiPieceRef.current) {
-        aiTargetRef.current = calculateBestMove(aiBoardRef.current, aiPieceRef.current, aiNextPiecesRef.current[0], aiDifficultyRef.current, aiB2bCounterRef.current, aiComboRef.current);
       }
     }
     
     stepAndRenderVfx(deltaTime);
     draw();
     requestRef.current = requestAnimationFrame(update);
-  }, [draw, stepAndRenderVfx, playerDrop, pollGamepad, playerMove, playerSoftDropToBottom, handling, lockPiece, collide, playerRotate, playerHardDrop, aiRotate, aiMove, aiHardDrop, aiLockPiece, calculateBestMove]);
+  }, [draw, stepAndRenderVfx, playerDrop, pollGamepad, playerMove, playerSoftDropToBottom, handling, lockPiece, collide, playerRotate, playerHardDrop, playerHold, aiRotate, aiMove, aiHardDrop, aiLockPiece, aiHoldPiece, planP1Move, planAiOpponentMove]);
+
+  /** Switching mode mid-run restarts into it; otherwise it just arms the next run. */
+  const changeMode = (mode: 'versus' | 'solo') => {
+    if (mode === gameMode) return;
+    setGameMode(mode);
+    gameModeRef.current = mode;
+    if (isPlayingRef.current || gameOverRef.current || aiGameOverRef.current) startGame();
+  };
 
   const startGame = () => {
+    pausedRef.current = false;
+    setPaused(false);
+
     pieceSequenceRef.current = [];
     p1PieceIndexRef.current = 0;
     aiPieceIndexRef.current = 0;
@@ -2180,6 +2176,7 @@ export default function App() {
 
     setScore(0);
     setAiScore(0);
+    setLines(0);
 
     setGameOver(false);
     setAiGameOver(false);
@@ -2188,7 +2185,17 @@ export default function App() {
 
     setHeldPiece(null);
     setHasHeldBoth(false);
-    
+
+    // AI brains
+    p1AiTargetRef.current = null;
+    aiTargetRef.current = null;
+    p1CanHoldRef.current = true;
+    aiCanHoldRef.current = true;
+    aiHoldRef.current = null;
+    setAiHold(null);
+    aiStrategyRef.current = null;
+    setAiStrategy(null);
+
     p1AiTimerRef.current = 0;
     aiTimerRef.current = 0;
     
@@ -2228,10 +2235,11 @@ export default function App() {
     setP1DemoGlow('none');
     
     initNextPieces();
-    aiInitNextPieces();
-
     spawnPiece();
-    aiSpawnPiece();
+    if (gameModeRef.current !== 'solo') {
+      aiInitNextPieces();
+      aiSpawnPiece();
+    }
 
     lastTimeRef.current = performance.now();
     dropCounterRef.current = 0;
@@ -2322,6 +2330,18 @@ export default function App() {
           '#ef4444',
           true
         );
+      } else if (fromEl && p1GarbageBarRef.current) {
+        const p1Rect = p1GarbageBarRef.current.getBoundingClientRect();
+        const originRect = new DOMRect(p1Rect.right + 280, p1Rect.top + 80, 120, 120);
+        emitGarbageBeamVfx(
+          arenaVfxRef.current,
+          originRect,
+          p1Rect,
+          8,
+          'p1',
+          '#ef4444',
+          true
+        );
       }
     } else if (key === 'actionCallouts') {
       const step = demoCalloutStepRef.current % 3;
@@ -2362,6 +2382,8 @@ export default function App() {
     ensureVfxLoop();
   }, [ensureVfxLoop, pushCallout]);
 
+  useEffect(() => { startGameRef.current = startGame; });
+
   const exportSettings = () => {
     const settings = {
       keybindings,
@@ -2386,9 +2408,11 @@ export default function App() {
     reader.onload = (event) => {
       try {
         const json = JSON.parse(event.target?.result as string);
-        if (json.keybindings) setKeybindings(json.keybindings);
-        if (json.gamepadBindings) setGamepadBindings(json.gamepadBindings);
-        if (json.handling) setHandling(json.handling);
+        // Spread over the defaults so a file exported before a new action
+        // existed still leaves that action bound.
+        if (json.keybindings) setKeybindings({ ...DEFAULT_KEYBINDINGS, ...json.keybindings });
+        if (json.gamepadBindings) setGamepadBindings({ ...DEFAULT_GAMEPAD_BINDINGS, ...json.gamepadBindings });
+        if (json.handling) setHandling({ ...DEFAULT_HANDLING, ...json.handling });
         if (json.animationSettings) setAnimationSettings({ ...DEFAULT_ANIMATION_SETTINGS, ...json.animationSettings });
       } catch (err) {
         console.error("Failed to parse settings file", err);
@@ -2407,7 +2431,7 @@ export default function App() {
   }, [draw]);
 
   useEffect(() => {
-    if (isPlaying && !gameOver) {
+    if (isPlaying) {
       lastTimeRef.current = performance.now();
       requestRef.current = requestAnimationFrame(update);
     }
@@ -2427,11 +2451,29 @@ export default function App() {
   // Keyboard controls
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (!isPlayingRef.current || gameOverRef.current || showSettings || listeningKey) return;
-      if (isAiEnabledRef.current) return;
       if (e.repeat) return;
-      
+      if (showSettings || listeningKey) return;
+
       const key = e.key;
+
+      // Pause works whenever a run is live; restart also works on the game-over
+      // screen, which is where a keyboard player most wants it.
+      if (isPlayingRef.current) {
+        if (key === keybindings.pause && !gameOverRef.current) {
+          e.preventDefault();
+          togglePause();
+          return;
+        }
+        if (key === keybindings.restart) {
+          e.preventDefault();
+          startGame();
+          return;
+        }
+      }
+
+      if (!isPlayingRef.current || gameOverRef.current || pausedRef.current) return;
+      if (isAiEnabledRef.current) return;
+
       let handled = false;
 
       if (key === keybindings.moveLeft) {
@@ -2511,7 +2553,7 @@ export default function App() {
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
     };
-  }, [keybindings, playerMove, playerDrop, playerHardDrop, playerRotate, playerHold, playerSoftDropToBottom, draw, showSettings, listeningKey, handling.sdf]);
+  }, [keybindings, playerMove, playerDrop, playerHardDrop, playerRotate, playerHold, playerSoftDropToBottom, draw, showSettings, listeningKey, handling.sdf, togglePause, startGame]);
 
   // Keybinding listener
   useEffect(() => {
@@ -2527,34 +2569,43 @@ export default function App() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [listeningKey]);
 
-  // Gamepad binding listener
+  // Live gamepad state while the settings panel is open: it drives both the
+  // status readout and rebinding, so "nothing happens" tells you why.
   useEffect(() => {
-    if (!listeningGamepadKey) return;
-    
-    let animationFrameId: number;
-    
-    const pollSettingsGamepad = () => {
-      const gamepads = navigator.getGamepads ? navigator.getGamepads() : [];
-      const gp = gamepads[0];
-      if (gp) {
-        for (let i = 0; i < gp.buttons.length; i++) {
-          if (gp.buttons[i].pressed) {
-            setGamepadBindings(prev => ({ ...prev, [listeningGamepadKey]: i }));
+    if (!showSettings || settingsTab !== 'gamepad') return;
+
+    let frame = 0;
+    let lastKey = '';
+    const tick = () => {
+      const probe = probeGamepad();
+      const gp = probe.status === 'ok' ? probe.pad : null;
+      const pressed = pressedButtons(gp);
+
+      const key = `${probe.status}|${gp ? gp.id : ''}|${gp ? gp.mapping : ''}|${pressed.join(',')}`;
+      if (key !== lastKey) {
+        lastKey = key;
+        setGamepadInfo({ probe: probe.status, id: gp ? gp.id : null, mapping: gp ? gp.mapping : null, pressed });
+        // Bind on the rising edge only, so a button held down when the row was
+        // clicked does not immediately claim the binding.
+        if (gp && listeningGamepadKey) {
+          const fresh = pressed.find(i => !padPressedRef.current.has(i));
+          if (fresh !== undefined) {
+            setGamepadBindings(prev => ({ ...prev, [listeningGamepadKey]: fresh }));
             setListeningGamepadKey(null);
-            return;
           }
         }
       }
-      animationFrameId = requestAnimationFrame(pollSettingsGamepad);
+      padPressedRef.current = new Set(pressed);
+
+      frame = requestAnimationFrame(tick);
     };
-    
-    animationFrameId = requestAnimationFrame(pollSettingsGamepad);
-    
-    return () => cancelAnimationFrame(animationFrameId);
-  }, [listeningGamepadKey]);
+
+    frame = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(frame);
+  }, [showSettings, settingsTab, listeningGamepadKey]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!isPlayingRef.current || gameOverRef.current || !pieceRef.current) return;
+    if (!isPlayingRef.current || gameOverRef.current || pausedRef.current || !pieceRef.current) return;
     if (isAiEnabledRef.current) return;
     
     if (e.button === 2) {
@@ -2654,9 +2705,29 @@ export default function App() {
         className="fixed inset-0 pointer-events-none z-40"
       />
 
-      <div className="mb-8 text-center relative z-10">
+      <div className="mb-6 flex flex-col items-center relative z-10">
         <h1 className="text-5xl font-bold tracking-tight text-white mb-3">Tetris Battle</h1>
-        <p className="text-slate-400 text-lg">Play against the AI!</p>
+        <p className="text-slate-400 text-lg mb-4">
+          {gameMode === 'solo' ? 'Single player marathon — nothing but you and the stack.' : 'Play against the AI!'}
+        </p>
+        <div className="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900 p-1">
+          {([
+            { mode: 'solo' as const, label: 'Single Player' },
+            { mode: 'versus' as const, label: 'Versus AI' },
+          ]).map(({ mode, label }) => (
+            <button
+              key={mode}
+              onClick={() => changeMode(mode)}
+              className={`px-5 py-2 rounded-lg text-sm font-semibold transition-colors ${
+                gameMode === mode
+                  ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/60'
+                  : 'text-slate-400 hover:text-slate-200 border border-transparent'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
       </div>
       
       <div className="flex flex-col xl:flex-row gap-8 items-center xl:items-start justify-center w-full max-w-[1400px] relative z-10">
@@ -2714,10 +2785,17 @@ export default function App() {
                 <div className="text-2xl font-mono font-bold text-cyan-400">{score}</div>
               )}
             </div>
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
-              <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
-              <div className="text-2xl font-mono font-bold text-red-500">{p1Garbage}</div>
-            </div>
+            {gameMode === 'solo' ? (
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Lines</h3>
+                <div className="text-2xl font-mono font-bold text-cyan-400">{lines}</div>
+              </div>
+            ) : (
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
+                <div className="text-2xl font-mono font-bold text-red-500">{p1Garbage}</div>
+              </div>
+            )}
           </div>
 
           <div
@@ -2807,6 +2885,30 @@ export default function App() {
                 </div>
               )}
             </div>
+            {paused && !gameOver && (
+              <div className="absolute inset-0 bg-slate-950/85 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl gap-3 z-30">
+                <h2 className="text-4xl font-black text-cyan-300 tracking-widest uppercase">Paused</h2>
+                <p className="text-slate-400 text-sm">
+                  Press <kbd className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-slate-200">{keyLabel(keybindings.pause)}</kbd> to resume
+                  {' · '}
+                  <kbd className="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 font-mono text-slate-200">{keyLabel(keybindings.restart)}</kbd> to restart
+                </p>
+                <div className="flex gap-3 mt-2">
+                  <button
+                    onClick={togglePause}
+                    className="px-5 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-semibold transition-colors"
+                  >
+                    Resume
+                  </button>
+                  <button
+                    onClick={startGame}
+                    className="px-5 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold transition-colors"
+                  >
+                    Restart
+                  </button>
+                </div>
+              </div>
+            )}
             {gameOver && (
               animationSettings.uiTransitions ? (
                 <motion.div
@@ -2817,20 +2919,29 @@ export default function App() {
                 >
                   <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
                   <p className="text-slate-300 text-lg">Score: {score}</p>
+                  {gameMode === 'solo' && (
+                    <p className="text-slate-400 text-sm mt-1">{lines} lines</p>
+                  )}
                 </motion.div>
               ) : (
                 <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl z-30">
                   <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
                   <p className="text-slate-300 text-lg">Score: {score}</p>
+                  {gameMode === 'solo' && (
+                    <p className="text-slate-400 text-sm mt-1">{lines} lines</p>
+                  )}
                 </div>
               )
             )}
           </div>
 
           <div className="flex flex-col gap-4">
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
+            <div
+              className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center overflow-hidden isolate"
+              style={{ transform: 'translateZ(0)' }}
+            >
               <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
-              <div className="flex flex-col gap-6">
+              <div className="flex flex-col gap-4">
                 {displayedNext.map((typeId, i) => (
                   animationSettings.queueAnimations ? (
                     <motion.div
@@ -2917,14 +3028,37 @@ export default function App() {
                   </div>
                   <select 
                     value={aiDifficulty} 
-                    onChange={e => setAiDifficulty(e.target.value as any)}
+                    onChange={e => {
+                      const next = e.target.value as Difficulty;
+                      setAiDifficulty(next);
+                      // Drop the cached plan; the next spawn re-plans at the new level.
+                      p1AiTargetRef.current = null;
+                      aiTargetRef.current = null;
+                    }}
                     className="w-full bg-slate-800 text-white border border-slate-700 rounded-lg p-1.5 text-sm outline-none focus:border-cyan-500"
                   >
-                    <option value="easy">Easy</option>
-                    <option value="medium">Medium</option>
-                    <option value="hard">Hard</option>
+                    {DIFFICULTIES.map(d => (
+                      <option key={d} value={d}>{DIFFICULTY_LABELS[d]}</option>
+                    ))}
                   </select>
+                  <p className="text-[11px] leading-snug text-slate-500 mt-2">
+                    {DIFFICULTY_NOTES[aiDifficulty]}
+                  </p>
+                  <p className="text-[11px] leading-snug text-slate-600 mt-1">
+                    Same search as Zetris: MisaMino beam search over the piece queue.
+                  </p>
                 </div>
+
+                {gameMode === 'versus' && (
+                  <div className="rounded-lg border border-slate-800 bg-slate-950/60 px-2 py-1.5">
+                    <div className="flex justify-between text-[11px]">
+                      <span className="text-slate-500">AI plan</span>
+                      <span className="text-cyan-400 font-mono truncate ml-2 max-w-[9rem] text-right">
+                        {aiStrategy?.label || 'thinking'}
+                      </span>
+                    </div>
+                  </div>
+                )}
 
                 <div>
                   <div className="flex justify-between mb-1">
@@ -2947,168 +3081,192 @@ export default function App() {
         </div>
 
         {/* Player 2 (AI) Area */}
-        <div className="flex gap-4 relative">
-          {animationSettings.uiTransitions && (
-            <motion.div
-              key={aiAmbient.pulseKey}
-              initial={{ opacity: aiAmbient.pulseKey > 0 ? 0.45 : 0.14, scale: aiAmbient.pulseKey > 0 ? 1.08 : 1 }}
-              animate={{ opacity: 0.14, scale: 1 }}
-              transition={{ duration: 0.7, ease: 'easeOut' }}
-              className="absolute -inset-6 rounded-[40px] blur-3xl pointer-events-none -z-10"
-              style={{
-                background: `radial-gradient(circle at center, ${aiAmbient.color}55 0%, transparent 70%)`,
-              }}
-            />
-          )}
+        {gameMode === 'versus' && (
+          <div className="flex gap-4 relative">
+            {animationSettings.uiTransitions && (
+              <motion.div
+                key={aiAmbient.pulseKey}
+                initial={{ opacity: aiAmbient.pulseKey > 0 ? 0.45 : 0.14, scale: aiAmbient.pulseKey > 0 ? 1.08 : 1 }}
+                animate={{ opacity: 0.14, scale: 1 }}
+                transition={{ duration: 0.7, ease: 'easeOut' }}
+                className="absolute -inset-6 rounded-[40px] blur-3xl pointer-events-none -z-10"
+                style={{
+                  background: `radial-gradient(circle at center, ${aiAmbient.color}55 0%, transparent 70%)`,
+                }}
+              />
+            )}
 
-          <div className="flex flex-col gap-4">
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
-              <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
-              <div className="flex flex-col gap-6">
-                {aiNextPieces.slice(0, 3).map((typeId, i) => (
-                  animationSettings.queueAnimations ? (
-                    <motion.div
-                      key={`${i}-${typeId}-${aiNextAnimKey}`}
-                      initial={{ y: 12, opacity: 0.35, scale: 0.88 }}
-                      animate={{ y: 0, opacity: 1, scale: 1 }}
-                      transition={{ type: 'spring', stiffness: 420, damping: 26, delay: i * 0.03 }}
-                      className="flex justify-center"
-                    >
-                      <MiniPiece typeId={typeId} />
-                    </motion.div>
+            <div className="flex flex-col gap-4">
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2 text-center">Hold</h3>
+                <div className="h-16 flex items-center justify-center overflow-hidden">
+                  {aiHold ? (
+                    animationSettings.queueAnimations ? (
+                      <motion.div
+                        key={`ai-hold-${aiHold}`}
+                        initial={{ scale: 0.65, y: -10, opacity: 0.2 }}
+                        animate={{ scale: 1, y: 0, opacity: 1 }}
+                        transition={{ type: 'spring', stiffness: 460, damping: 24 }}
+                      >
+                        <MiniPiece typeId={aiHold} disabled={!aiCanHoldRef.current} />
+                      </motion.div>
+                    ) : (
+                      <MiniPiece typeId={aiHold} disabled={!aiCanHoldRef.current} />
+                    )
                   ) : (
-                    <div key={i} className="flex justify-center">
-                      <MiniPiece typeId={typeId} />
-                    </div>
-                  )
-                ))}
+                    <span className="text-slate-600 text-sm">Empty</span>
+                  )}
+                </div>
+              </div>
+              <div
+                className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 flex flex-col items-center overflow-hidden isolate"
+                style={{ transform: 'translateZ(0)' }}
+              >
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-4 text-center">Next</h3>
+                <div className="flex flex-col gap-4">
+                  {aiNextPieces.slice(0, 3).map((typeId, i) => (
+                    animationSettings.queueAnimations ? (
+                      <motion.div
+                        key={`${i}-${typeId}-${aiNextAnimKey}`}
+                        initial={{ y: 12, opacity: 0.35, scale: 0.88 }}
+                        animate={{ y: 0, opacity: 1, scale: 1 }}
+                        transition={{ type: 'spring', stiffness: 420, damping: 26, delay: i * 0.03 }}
+                        className="flex justify-center"
+                      >
+                        <MiniPiece typeId={typeId} />
+                      </motion.div>
+                    ) : (
+                      <MiniPiece key={i} typeId={typeId} />
+                    )
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div
+              ref={aiBoardBoxRef}
+              className={`relative bg-slate-900 p-4 rounded-3xl border-4 border-slate-800 shadow-2xl flex gap-3 will-change-transform ${
+                aiShowDanger ? 'animate-danger-pulse' : aiShowFever ? 'animate-fever-aura' : ''
+              }`}
+            >
+              <div className="relative">
+                <canvas
+                  ref={aiCanvasRef}
+                  width={COLS * BLOCK_SIZE}
+                  height={ROWS * BLOCK_SIZE}
+                  className="bg-slate-950 rounded-xl block"
+                />
+
+                {aiShowDanger && (
+                  <div
+                    className="absolute inset-0 rounded-xl pointer-events-none"
+                    style={{
+                      background: 'radial-gradient(circle at 50% 15%, rgba(239,68,68,0.28) 0%, transparent 65%)',
+                    }}
+                  />
+                )}
+
+                {animationSettings.actionCallouts && (
+                  <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center overflow-visible z-20">
+                    <AnimatePresence>
+                      {aiCallouts.map((c) => (
+                        <motion.div
+                          key={c.id}
+                          initial={{ opacity: 0, scale: 0.55, y: 18 }}
+                          animate={{ opacity: 1, scale: 1, y: -14 }}
+                          exit={{ opacity: 0, scale: 1.08, y: -42 }}
+                          transition={{ type: 'spring', stiffness: 460, damping: 24 }}
+                          className="text-center select-none my-1 px-3 py-1 rounded-xl bg-slate-950/65 backdrop-blur-[2px] border border-white/10 shadow-xl"
+                          style={{
+                            boxShadow: `0 0 24px ${c.accentColor}45`,
+                          }}
+                        >
+                          <div
+                            className="text-xl font-black tracking-wider uppercase drop-shadow"
+                            style={{ color: c.color }}
+                          >
+                            {c.title}
+                          </div>
+                          {c.subtitle && (
+                            <div className="text-xs font-extrabold tracking-widest text-yellow-300 uppercase mt-0.5">
+                              {c.subtitle}
+                            </div>
+                          )}
+                          {c.badge && (
+                            <div className="text-[11px] font-mono font-bold text-cyan-200 mt-0.5">
+                              {c.badge}
+                            </div>
+                          )}
+                        </motion.div>
+                      ))}
+                    </AnimatePresence>
+                  </div>
+                )}
+              </div>
+              <div
+                ref={aiGarbageBarRef}
+                className={`w-3 bg-slate-950 rounded-full overflow-hidden flex flex-col justify-end border border-slate-800 relative transition-shadow ${
+                  animationSettings.garbageBeams && aiGarbage > 0 ? 'shadow-[0_0_12px_rgba(239,68,68,0.65)]' : ''
+                }`}
+              >
+                <div 
+                  className="bg-red-500 w-full transition-all duration-300 absolute bottom-0" 
+                  style={{ height: `${Math.min(100, (aiGarbage / ROWS) * 100)}%` }}
+                />
+                {animationSettings.garbageBeams && aiGarbageSurgeKey > 0 && (
+                  <motion.div
+                    key={aiGarbageSurgeKey}
+                    initial={{ opacity: 0.95 }}
+                    animate={{ opacity: 0 }}
+                    transition={{ duration: 0.4 }}
+                    className="absolute inset-0 bg-white pointer-events-none"
+                  />
+                )}
+              </div>
+              {aiGameOver && (
+                animationSettings.uiTransitions ? (
+                  <motion.div
+                    initial={{ opacity: 0, scale: 0.92 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    transition={{ type: 'spring', stiffness: 320, damping: 26 }}
+                    className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl z-30"
+                  >
+                    <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
+                    <p className="text-slate-300 text-lg">Score: {aiScore}</p>
+                  </motion.div>
+                ) : (
+                  <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl z-30">
+                    <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
+                    <p className="text-slate-300 text-lg">Score: {aiScore}</p>
+                  </div>
+                )
+              )}
+            </div>
+
+            <div className="flex flex-col gap-4">
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Score</h3>
+                {animationSettings.uiTransitions ? (
+                  <motion.div
+                    key={aiScore}
+                    initial={{ scale: aiScore > 0 ? 1.24 : 1, color: '#ffffff' }}
+                    animate={{ scale: 1, color: '#22d3ee' }}
+                    transition={{ type: 'spring', stiffness: 420, damping: 22 }}
+                    className="text-2xl font-mono font-bold text-cyan-400"
+                  >
+                    {aiScore}
+                  </motion.div>
+                ) : (
+                  <div className="text-2xl font-mono font-bold text-cyan-400">{aiScore}</div>
+                )}
+              </div>
+              <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
+                <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
+                <div className="text-2xl font-mono font-bold text-red-500">{aiGarbage}</div>
               </div>
             </div>
           </div>
-
-          <div
-            ref={aiBoardBoxRef}
-            className={`relative bg-slate-900 p-4 rounded-3xl border-4 border-slate-800 shadow-2xl flex gap-3 will-change-transform ${
-              aiShowDanger ? 'animate-danger-pulse' : aiShowFever ? 'animate-fever-aura' : ''
-            }`}
-          >
-            <div className="relative">
-              <canvas
-                ref={aiCanvasRef}
-                width={COLS * BLOCK_SIZE}
-                height={ROWS * BLOCK_SIZE}
-                className="bg-slate-950 rounded-xl block"
-              />
-
-              {aiShowDanger && (
-                <div
-                  className="absolute inset-0 rounded-xl pointer-events-none"
-                  style={{
-                    background: 'radial-gradient(circle at 50% 15%, rgba(239,68,68,0.28) 0%, transparent 65%)',
-                  }}
-                />
-              )}
-
-              {animationSettings.actionCallouts && (
-                <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center overflow-visible z-20">
-                  <AnimatePresence>
-                    {aiCallouts.map((c) => (
-                      <motion.div
-                        key={c.id}
-                        initial={{ opacity: 0, scale: 0.55, y: 18 }}
-                        animate={{ opacity: 1, scale: 1, y: -14 }}
-                        exit={{ opacity: 0, scale: 1.08, y: -42 }}
-                        transition={{ type: 'spring', stiffness: 460, damping: 24 }}
-                        className="text-center select-none my-1 px-3 py-1 rounded-xl bg-slate-950/65 backdrop-blur-[2px] border border-white/10 shadow-xl"
-                        style={{
-                          boxShadow: `0 0 24px ${c.accentColor}45`,
-                        }}
-                      >
-                        <div
-                          className="text-xl font-black tracking-wider uppercase drop-shadow"
-                          style={{ color: c.color }}
-                        >
-                          {c.title}
-                        </div>
-                        {c.subtitle && (
-                          <div className="text-xs font-extrabold tracking-widest text-yellow-300 uppercase mt-0.5">
-                            {c.subtitle}
-                          </div>
-                        )}
-                        {c.badge && (
-                          <div className="text-[11px] font-mono font-bold text-cyan-200 mt-0.5">
-                            {c.badge}
-                          </div>
-                        )}
-                      </motion.div>
-                    ))}
-                  </AnimatePresence>
-                </div>
-              )}
-            </div>
-            <div
-              ref={aiGarbageBarRef}
-              className={`w-3 bg-slate-950 rounded-full overflow-hidden flex flex-col justify-end border border-slate-800 relative transition-shadow ${
-                animationSettings.garbageBeams && aiGarbage > 0 ? 'shadow-[0_0_12px_rgba(239,68,68,0.65)]' : ''
-              }`}
-            >
-              <div 
-                className="bg-red-500 w-full transition-all duration-300 absolute bottom-0" 
-                style={{ height: `${Math.min(100, (aiGarbage / ROWS) * 100)}%` }}
-              />
-              {animationSettings.garbageBeams && aiGarbageSurgeKey > 0 && (
-                <motion.div
-                  key={aiGarbageSurgeKey}
-                  initial={{ opacity: 0.95 }}
-                  animate={{ opacity: 0 }}
-                  transition={{ duration: 0.4 }}
-                  className="absolute inset-0 bg-white pointer-events-none"
-                />
-              )}
-            </div>
-            {aiGameOver && (
-              animationSettings.uiTransitions ? (
-                <motion.div
-                  initial={{ opacity: 0, scale: 0.92 }}
-                  animate={{ opacity: 1, scale: 1 }}
-                  transition={{ type: 'spring', stiffness: 320, damping: 26 }}
-                  className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl z-30"
-                >
-                  <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
-                  <p className="text-slate-300 text-lg">Score: {aiScore}</p>
-                </motion.div>
-              ) : (
-                <div className="absolute inset-0 bg-slate-950/80 backdrop-blur-sm flex flex-col items-center justify-center rounded-2xl z-30">
-                  <h2 className="text-4xl font-black text-red-500 mb-2 tracking-widest uppercase">Game Over</h2>
-                  <p className="text-slate-300 text-lg">Score: {aiScore}</p>
-                </div>
-              )
-            )}
-          </div>
-
-          <div className="flex flex-col gap-4">
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
-              <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Score</h3>
-              {animationSettings.uiTransitions ? (
-                <motion.div
-                  key={aiScore}
-                  initial={{ scale: aiScore > 0 ? 1.24 : 1, color: '#ffffff' }}
-                  animate={{ scale: 1, color: '#22d3ee' }}
-                  transition={{ type: 'spring', stiffness: 420, damping: 22 }}
-                  className="text-2xl font-mono font-bold text-cyan-400"
-                >
-                  {aiScore}
-                </motion.div>
-              ) : (
-                <div className="text-2xl font-mono font-bold text-cyan-400">{aiScore}</div>
-              )}
-            </div>
-            <div className="bg-slate-900 p-4 rounded-2xl border border-slate-800 shadow-xl w-32 text-center">
-              <h3 className="text-slate-400 text-sm font-semibold uppercase tracking-wider mb-2">Garbage</h3>
-              <div className="text-2xl font-mono font-bold text-red-500">{aiGarbage}</div>
-            </div>
-          </div>
-        </div>
+        )}
       </div>
 
       <AnimationStudio
@@ -3134,7 +3292,7 @@ export default function App() {
               animate={{ opacity: 1, scale: 1, y: 0 }}
               exit={animationSettings.uiTransitions ? { opacity: 0, scale: 0.94, y: 10 } : undefined}
               transition={{ type: 'spring', stiffness: 380, damping: 28 }}
-              className="bg-slate-900 p-8 rounded-2xl border border-slate-800 shadow-2xl w-full max-w-md"
+              className="bg-slate-900 p-8 rounded-2xl border border-slate-800 shadow-2xl w-full max-w-md max-h-[90vh] overflow-y-auto"
             >
             <div className="flex justify-between items-center mb-6">
               <h2 className="text-2xl font-bold text-white">Controls</h2>
@@ -3203,7 +3361,7 @@ export default function App() {
                           : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
                       }`}
                     >
-                      {listeningKey === action ? 'Press key...' : (String(key) === ' ' ? 'Space' : String(key).replace('Arrow', ''))}
+                      {listeningKey === action ? 'Press key...' : keyLabel(String(key))}
                     </button>
                   </div>
                 ))}
@@ -3212,6 +3370,35 @@ export default function App() {
 
             {settingsTab === 'gamepad' && (
               <div className="space-y-4">
+                <div className={`rounded-lg px-3 py-2 text-[11px] border ${
+                  gamepadInfo.id
+                    ? 'border-emerald-700/60 bg-emerald-500/10 text-emerald-300'
+                    : 'border-amber-700/60 bg-amber-500/10 text-amber-300'
+                }`}>
+                  {gamepadInfo.id ? (
+                    <span>
+                      Controller: <span className="font-mono">{gamepadInfo.id.slice(0, 48)}</span>
+                      <span className="text-emerald-400/70 block">
+                        {padFamilyName(detectPadFamily(gamepadInfo.id))} — the button names below follow it
+                      </span>
+                      {gamepadInfo.pressed.length > 0 && (
+                        <span className="text-cyan-300 block">buttons pressed: {gamepadInfo.pressed.join(', ')}</span>
+                      )}
+                    </span>
+                  ) : gamepadInfo.probe === 'blocked' ? (
+                    <span>
+                      This page is not allowed to read controllers (the embedder did not grant the
+                      gamepad permission). Open the game in its own browser tab and it will work.
+                    </span>
+                  ) : gamepadInfo.probe === 'unsupported' ? (
+                    <span>This browser does not expose the Gamepad API.</span>
+                  ) : (
+                    <span>
+                      No controller detected. Press a button on it — the browser only reports a pad
+                      once it has seen input, and the window has to be focused.
+                    </span>
+                  )}
+                </div>
                 {Object.entries(gamepadBindings).map(([action, btnIndex]) => (
                   <div key={action} className="flex justify-between items-center">
                     <span className="text-slate-300 capitalize">{action.replace(/([A-Z])/g, ' $1').trim()}</span>
@@ -3223,10 +3410,19 @@ export default function App() {
                           : 'bg-slate-800 border-slate-700 text-slate-300 hover:bg-slate-700'
                       }`}
                     >
-                      {listeningGamepadKey === action ? 'Press button...' : `Button ${btnIndex}`}
+                      {listeningGamepadKey === action
+                        ? 'Press button...'
+                        : buttonLabel(
+                            Number(btnIndex),
+                            gamepadInfo.id ? { id: gamepadInfo.id, mapping: gamepadInfo.mapping } : null,
+                          )}
                     </button>
                   </div>
                 ))}
+                <p className="text-[11px] leading-snug text-slate-500">
+                  Click a row, then press the button you want on the controller. Sticks are always
+                  bound to movement. Xbox-style layout: A/B/X/Y, LB/RB, D-pad.
+                </p>
               </div>
             )}
 
